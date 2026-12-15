@@ -9,8 +9,10 @@ use App\Http\Resources\AuditLogResource;
 use App\Models\AuditLog;
 use App\Models\Currency;
 use App\Models\PlatformAdmin;
+use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Services\TenantProvisioner;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -29,7 +31,7 @@ use Illuminate\Validation\ValidationException;
  */
 class PlatformController extends Controller
 {
-    public function __construct(private readonly AuditLogger $audit) {}
+    public function __construct(private readonly AuditLogger $audit, private readonly SubscriptionService $subscriptions) {}
 
     /** @unauthenticated */
     public function login(Request $request): JsonResponse
@@ -78,7 +80,8 @@ class PlatformController extends Controller
             'staff_total' => DB::table('users')->where('is_active', true)->count(),
             'patients_total' => DB::table('patients')->whereNull('deleted_at')->count(),
             'appointments_30d' => DB::table('appointments')->where('starts_at', '>=', $since)->count(),
-            'by_plan' => Tenant::query()->groupBy('plan')->selectRaw('plan, COUNT(*) AS count')->pluck('count', 'plan'),
+            'by_plan' => $this->clinicsByPlan(),
+            'pending_orders' => DB::table('subscription_orders')->where('status', 'pending')->count(),
             'by_country' => Tenant::query()->groupBy('country_code')->selectRaw('country_code, COUNT(*) AS count')->pluck('count', 'country_code'),
         ]]);
     }
@@ -102,8 +105,12 @@ class PlatformController extends Controller
             ->latest('id')
             ->paginate(25);
 
+        $terms = $this->subscriptions->currentFor(collect($page->items())->pluck('id')->all());
+
         return response()->json([
-            'data' => collect($page->items())->map(fn (Tenant $t) => $this->tenantPayload($t)),
+            'data' => collect($page->items())->map(fn (Tenant $t) => $this->tenantPayload($t) + [
+                'subscription' => $this->subscriptions->status($t, $terms->get($t->id))->toArray(),
+            ]),
             'meta' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'total' => $page->total(), 'per_page' => $page->perPage()],
         ]);
     }
@@ -136,7 +143,8 @@ class PlatformController extends Controller
             'country_code' => ['required', Rule::in(['IN', 'AE', 'SA', 'KW', 'BH', 'OM', 'QA'])],
             'currency_code' => ['required', Rule::exists('currencies', 'code')],
             'timezone' => ['required', 'timezone:all'],
-            'plan' => ['required', 'in:trial,standard,premium'],
+            // "trial" or the code of a plan on sale ("standard"/"premium" without such a plan mean unmanaged).
+            'plan' => ['required', Rule::in(['trial', 'standard', 'premium', ...SubscriptionPlan::query()->where('is_active', true)->pluck('code')])],
             'email' => ['nullable', 'email'],
             'phone' => ['nullable', 'string', 'max:32'],
             'branch_name' => ['required', 'string', 'max:120'],
@@ -152,6 +160,12 @@ class PlatformController extends Controller
             ['name' => $data['owner_name'], 'email' => $data['owner_email'], 'password' => $data['owner_password']],
         );
 
+        if ($plan = SubscriptionPlan::query()->where('code', $data['plan'])->where('is_active', true)->first()) {
+            /** @var PlatformAdmin $admin */
+            $admin = Auth::guard('platform')->user();
+            $this->subscriptions->assign($tenant, $plan, $admin);
+        }
+
         $this->audit->record('tenant_provisioned', $tenant, [], ['name' => $tenant->name, 'slug' => $tenant->slug], $tenant->id);
 
         return response()->json(['data' => $this->tenantPayload($tenant->refresh())], 201);
@@ -162,7 +176,6 @@ class PlatformController extends Controller
         $data = $request->validate([
             'name' => ['sometimes', 'string', 'max:120'],
             'status' => ['sometimes', Rule::enum(TenantStatus::class)],
-            'plan' => ['sometimes', 'in:trial,standard,premium'],
             'trial_ends_at' => ['nullable', 'date'],
         ]);
 
@@ -182,6 +195,17 @@ class PlatformController extends Controller
             AuditLog::query()->where(fn ($q) => $q->where('actor_type', 'platform')->orWhereIn('event', ['tenant_provisioned']))
                 ->latest('id')->paginate(50)
         );
+    }
+
+    /** @return array<string, int> Clinics per current plan name. */
+    private function clinicsByPlan(): array
+    {
+        $tenants = Tenant::query()->get(['id', 'plan']);
+        $terms = $this->subscriptions->currentFor($tenants->pluck('id')->all());
+
+        return $tenants
+            ->countBy(fn (Tenant $t) => $terms->get($t->id)?->plan_name ?? ($t->plan === 'trial' ? 'Trial' : 'No subscription'))
+            ->all();
     }
 
     private function tenantPayload(Tenant $t): array

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Branch;
 use App\Models\Tenant;
 use App\Services\EnquiryService;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +24,7 @@ class PublicEnquiryController extends Controller
     {
         $tenant = Tenant::query()->where('slug', $slug)->first();
         abort_unless($tenant?->isActive(), 404);
+        abort_if(app(SubscriptionService::class)->status($tenant)->isReadOnly(), 403, 'This form is unavailable at the moment. Please call the clinic.');
 
         $data = $request->validate([
             'name' => ['required', 'string', 'max:128'],

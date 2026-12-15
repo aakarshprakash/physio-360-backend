@@ -10,17 +10,19 @@ use App\Http\Resources\UserResource;
 use App\Models\Branch;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Subscriptions\SubscriptionService;
+use App\Services\TenantProvisioner;
 use App\Tenancy\TenantContext;
+use App\Tenancy\TenantScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use App\Tenancy\TenantScope;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Str;
-use Laravel\Sanctum\PersonalAccessToken;
 use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password as PasswordRule;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
 
 /**
  * @tags Staff · Auth
@@ -65,6 +67,52 @@ class AuthController extends Controller
             $this->audit->record('login', $user);
 
             return response()->json(['data' => $this->mePayload($user)]);
+        });
+    }
+
+    /**
+     * Start a free trial: creates the clinic with its owner and signs them in.
+     * Call GET /sanctum/csrf-cookie first.
+     *
+     * @unauthenticated
+     */
+    public function signup(Request $request, TenantProvisioner $provisioner): JsonResponse
+    {
+        abort_unless(config('physio.signup.enabled'), 404);
+
+        $data = $request->validate([
+            'clinic_name' => ['required', 'string', 'min:3', 'max:120'],
+            'city' => ['nullable', 'string', 'max:80'],
+            'name' => ['required', 'string', 'min:2', 'max:120'],
+            'email' => ['required', 'email:rfc', 'max:190', 'unique:users,email'],
+            'phone' => ['required', 'string', 'regex:/^[+0-9 ()-]{7,20}$/'],
+            'password' => ['required', 'string', PasswordRule::defaults()],
+            'website' => ['nullable', 'max:0'], // honeypot: real people never fill this hidden field
+        ], ['email.unique' => 'An account with this email already exists. Sign in instead.']);
+
+        $tenant = $provisioner->provision([
+            'name' => $data['clinic_name'],
+            'email' => strtolower($data['email']),
+            'phone' => $data['phone'],
+            'city' => $data['city'] ?? null,
+            'plan' => 'trial',
+        ], [
+            'name' => $data['name'],
+            'email' => strtolower($data['email']),
+            'password' => $data['password'],
+        ]);
+
+        /** @var User $user */
+        $user = $this->tenants->run($tenant, fn () => User::query()->firstOrFail());
+        Auth::guard('web')->login($user);
+        $request->session()->regenerate();
+        $request->session()->put('authenticated_at', time());
+        $user->forceFill(['last_login_at' => now()])->saveQuietly();
+
+        return $this->tenants->run($tenant, function () use ($user) {
+            $this->audit->record('clinic_signed_up', $user);
+
+            return response()->json(['data' => $this->mePayload($user)], 201);
         });
     }
 
@@ -208,6 +256,8 @@ class AuthController extends Controller
             ),
             'permissions' => $user->getAllPermissions()->pluck('name')->values(),
             'must_change_password' => (bool) $user->must_change_password,
+            'subscription' => app(SubscriptionService::class)->status($tenant)->toArray()
+                + ['usage' => app(SubscriptionService::class)->usage($tenant)],
         ];
     }
 }

@@ -28,6 +28,14 @@ return [
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
     ],
 
+    // SYSNAC's own Razorpay account, for clinics paying their subscription online.
+    // Separate from each clinic's account, which collects patient payments.
+    'sysnac_razorpay' => [
+        'key_id' => env('SYSNAC_RAZORPAY_KEY_ID'),
+        'key_secret' => env('SYSNAC_RAZORPAY_KEY_SECRET'),
+        'webhook_secret' => env('SYSNAC_RAZORPAY_WEBHOOK_SECRET'),
+    ],
+
     'slack' => [
         'notifications' => [
             'bot_user_oauth_token' => env('SLACK_BOT_USER_OAUTH_TOKEN'),

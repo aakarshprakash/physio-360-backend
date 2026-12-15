@@ -9,6 +9,7 @@ use App\Models\PaymentLink;
 use App\Models\Tenant;
 use App\Services\Billing\InvoiceService;
 use App\Services\Payments\RazorpayGateway;
+use App\Services\Subscriptions\SubscriptionCheckout;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -23,6 +24,16 @@ use Illuminate\Http\Request;
 class WebhookController extends Controller
 {
     /** @unauthenticated */
+    /** SYSNAC's own Razorpay account: a clinic paid for its plan online. */
+    public function subscription(Request $request, SubscriptionCheckout $checkout): JsonResponse
+    {
+        if (! $checkout->handleWebhook($request->getContent(), $request->header('X-Razorpay-Signature'))) {
+            return response()->json(['message' => 'Invalid signature.'], 401);
+        }
+
+        return response()->json(['message' => 'OK']);
+    }
+
     public function razorpay(Request $request, string $slug, RazorpayGateway $gateway, InvoiceService $invoices, TenantContext $context): JsonResponse
     {
         $tenant = Tenant::query()->where('slug', $slug)->first();

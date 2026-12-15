@@ -28,6 +28,7 @@ class ClinicalNote extends Model
             'objective' => 'encrypted',
             'assessment' => 'encrypted',
             'plan' => 'encrypted',
+            'treatments' => 'array',
             'pain_score' => 'integer',
             'signed_at' => 'datetime',
         ];
@@ -48,6 +49,11 @@ class ClinicalNote extends Model
         return $this->belongsTo(User::class, 'signed_by');
     }
 
+    public function treatmentPlan(): BelongsTo
+    {
+        return $this->belongsTo(TreatmentPlan::class);
+    }
+
     public function appointment(): BelongsTo
     {
         return $this->belongsTo(Appointment::class);
@@ -63,6 +69,8 @@ class ClinicalNote extends Model
         return hash('sha256', json_encode([
             $this->id, $this->patient_id, $this->author_id,
             $this->subjective, $this->objective, $this->assessment, $this->plan, $this->pain_score,
+            // Added later: only part of the hash when used, so older signatures still verify.
+            ...($this->treatments || $this->treatment_plan_id ? [$this->treatments, $this->treatment_plan_id] : []),
         ]));
     }
 }

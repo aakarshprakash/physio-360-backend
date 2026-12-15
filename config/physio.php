@@ -19,6 +19,15 @@ return [
     | (encrypted, Settings → Messaging). Without them, messages are logged as
     | "manual" and staff send them via a prefilled WhatsApp / SMS link.
     */
+    /*
+    | Self-service sign-up from the clinic app: a new clinic gets a free trial,
+    | then chooses a plan and pays (Settings → Subscription).
+    */
+    'signup' => [
+        'enabled' => (bool) env('SELF_SIGNUP_ENABLED', true),
+        'trial_days' => (int) env('TRIAL_DAYS', 30),
+    ],
+
     'twilio' => [
         'base_url' => env('TWILIO_BASE_URL', 'https://api.twilio.com'),
     ],

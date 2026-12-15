@@ -15,6 +15,7 @@ use App\Models\Assessment;
 use App\Models\AttendanceRecord;
 use App\Models\Branch;
 use App\Models\ClinicalNote;
+use App\Models\Enquiry;
 use App\Models\Exercise;
 use App\Models\ExerciseLog;
 use App\Models\InsurancePayer;
@@ -28,6 +29,7 @@ use App\Models\ProgressEntry;
 use App\Models\Room;
 use App\Models\SalaryStructure;
 use App\Models\Service;
+use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\TreatmentPlan;
 use App\Models\User;
@@ -54,6 +56,7 @@ use Carbon\CarbonImmutable;
 use Faker\Factory as Faker;
 use Faker\Generator;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -96,6 +99,8 @@ class DemoSeeder extends Seeder
         $admin->name = 'SYSNAC Admin';
         $admin->password = self::PASSWORD;
         $admin->save();
+
+        $this->samplePlans();
 
         if (Tenant::query()->where('slug', 'demo')->exists()) {
             $this->command?->warn('Demo data already present; skipping.');
@@ -328,39 +333,8 @@ class DemoSeeder extends Seeder
 
         // Six weeks of history and two weeks ahead across practitioners.
         for ($d = -42; $d <= 14; $d++) {
-            $day = $today->addDays($d);
-            if ($day->dayOfWeek === 0 || $d === 0) {
-                continue;
-            }
-
-            foreach ($practitioners as $p => $practitioner) {
-                if ($p === 2 && $day->dayOfWeek === 6) {
-                    continue;
-                }
-                $slots = $this->faker->randomElements(['09:00', '10:00', '11:00', '12:00', '14:00', '15:00', '16:00', '17:00', '18:00'], mt_rand(3, 6));
-                foreach ($slots as $time) {
-                    $patient = $all[mt_rand(0, count($all) - 1)];
-                    $service = $services[$this->faker->randomElement(['FOLLOW', 'FOLLOW', 'FOLLOW', 'SPORTS', 'ASSESS', 'NEEDLE', 'POSTOP'])];
-                    $isHome = mt_rand(1, 18) === 1;
-                    $appointment = $this->book($patient, $practitioner, $kochi, $day->setTimeFromTimeString($time),
-                        $isHome ? $services['HOME'] : $service, $isHome ? null : $rooms[mt_rand(0, $rooms->count() - 1)], $isHome);
-
-                    if (! $appointment) {
-                        continue;
-                    }
-
-                    if ($d < 0) {
-                        $roll = mt_rand(1, 100);
-                        $status = $roll <= 84 ? AppointmentStatus::Completed : ($roll <= 92 ? AppointmentStatus::Cancelled : AppointmentStatus::NoShow);
-                        $this->advance($appointment, $status, $practitioner);
-
-                        if ($status === AppointmentStatus::Completed && $d >= -28) {
-                            $this->bill($appointment, $practitioner, $d);
-                        }
-                    } elseif (mt_rand(1, 2) === 1) {
-                        $this->advance($appointment, AppointmentStatus::Confirmed, $practitioner);
-                    }
-                }
+            if ($d !== 0) {
+                $this->fillDay($today, $d, $practitioners, $kochi, $all);
             }
         }
 
@@ -379,6 +353,242 @@ class DemoSeeder extends Seeder
             );
         } catch (SlotConflict) {
             // fine for demo data
+        }
+    }
+
+    /**
+     * Books a random day of visits for each practitioner, $d days from today:
+     * past visits are completed (and billed in the last four weeks), cancelled
+     * or no-shows; on today itself, visits that have already started are
+     * completed and the rest are still to come.
+     *
+     * @param  list<User>  $practitioners
+     * @param  list<Patient>  $patients
+     */
+    private function fillDay(CarbonImmutable $today, int $d, array $practitioners, Branch $kochi, array $patients, ?User $skip = null): void
+    {
+        $day = $today->addDays($d);
+        if ($day->dayOfWeek === 0) {
+            return;
+        }
+        $services = Service::query()->get()->keyBy('code');
+        $rooms = Room::query()->where('branch_id', $kochi->id)->get();
+        $now = CarbonImmutable::now($today->getTimezone());
+
+        foreach ($practitioners as $p => $practitioner) {
+            if (($p === 2 && $day->dayOfWeek === 6) || $practitioner->is($skip)) {
+                continue;
+            }
+            $slots = $this->faker->randomElements(['09:00', '10:00', '11:00', '12:00', '14:00', '15:00', '16:00', '17:00', '18:00'], mt_rand(3, 6));
+            foreach ($slots as $time) {
+                $patient = $patients[mt_rand(0, count($patients) - 1)];
+                $service = $services[$this->faker->randomElement(['FOLLOW', 'FOLLOW', 'FOLLOW', 'SPORTS', 'ASSESS', 'NEEDLE', 'POSTOP'])];
+                $isHome = mt_rand(1, 18) === 1;
+                $start = $day->setTimeFromTimeString($time);
+                $appointment = $this->book($patient, $practitioner, $kochi, $start,
+                    $isHome ? $services['HOME'] : $service, $isHome ? null : $rooms[mt_rand(0, $rooms->count() - 1)], $isHome);
+
+                if (! $appointment) {
+                    continue;
+                }
+
+                if ($d < 0 || ($d === 0 && $start->lessThan($now))) {
+                    $roll = $d === 0 ? 1 : mt_rand(1, 100);
+                    $status = $roll <= 84 ? AppointmentStatus::Completed : ($roll <= 92 ? AppointmentStatus::Cancelled : AppointmentStatus::NoShow);
+                    $this->advance($appointment, $status, $practitioner);
+
+                    if ($status === AppointmentStatus::Completed && $d >= -28) {
+                        $this->bill($appointment, $practitioner, $d);
+                    }
+                } elseif (mt_rand(1, 2) === 1) {
+                    $this->advance($appointment, AppointmentStatus::Confirmed, $practitioner);
+                }
+            }
+        }
+    }
+
+    /**
+     * Brings an older demo clinic up to date without touching what is there:
+     * books the days after the last booked visit (up to six weeks back and
+     * two weeks ahead), today's list for Dr. Sarah, a walk-in patient, fresh
+     * enquiries and a re-assessment for Anil. Run by `php artisan demo:refresh`.
+     *
+     * @return array<string, int> what was added
+     */
+    public function topUp(): array
+    {
+        config(['queue.default' => 'sync', 'mail.default' => 'array']);
+        mt_srand((int) now()->format('Ymd'));
+        $this->faker->seed((int) now()->format('Ymd'));
+
+        $tenant = Tenant::query()->where('slug', 'demo')->first();
+        if (! $tenant) {
+            return [];
+        }
+
+        return $this->context->run($tenant, function (Tenant $tenant) {
+            $tz = $tenant->timezone;
+            $today = CarbonImmutable::now($tz)->startOfDay();
+            $before = ['appointments' => Appointment::query()->count(), 'invoices' => DB::table('invoices')->where('tenant_id', $tenant->id)->count(),
+                'patients' => Patient::query()->count(), 'enquiries' => DB::table('enquiries')->where('tenant_id', $tenant->id)->count(),
+                'assessments' => Assessment::query()->count()];
+
+            $kochi = Branch::query()->where('code', 'KOC')->first();
+            $staff = User::query()->whereIn('email', ['sarah@physio360.test', 'arjun@physio360.test', 'fatima@physio360.test'])->get()->keyBy('email');
+            if (! $kochi || $staff->count() < 3) {
+                return [];
+            }
+            $sarah = $staff['sarah@physio360.test'];
+            $practitioners = [$sarah, $staff['arjun@physio360.test'], $staff['fatima@physio360.test']];
+            $patients = Patient::query()->orderBy('id')->get();
+            $all = $patients->values()->all();
+            $byName = $patients->keyBy(fn (Patient $p) => trim($p->first_name.' '.$p->last_name));
+
+            // Dr. Sarah's fixed list goes first so random visits cannot take her patients' slots.
+            $last = Appointment::query()->max('starts_at');
+            $sarahToday = Appointment::query()->where('practitioner_id', $sarah->id)
+                ->whereBetween('starts_at', [$today->utc(), $today->endOfDay()->utc()])->exists();
+            if ($today->dayOfWeek !== 0 && ! $sarahToday) {
+                $this->sarahsDay($today, $sarah, $kochi, $byName);
+            }
+
+            $from = $last ? max(-42, (int) $today->diffInDays(CarbonImmutable::parse($last, 'UTC')->setTimezone($tz)->startOfDay()) + 1) : -42;
+            for ($d = $from; $d <= 14; $d++) {
+                $this->fillDay($today, $d, $practitioners, $kochi, $all, $d === 0 ? $sarah : null);
+            }
+
+            $this->freshEnquiries($kochi, $today);
+            $this->reassessAnil($today, $sarah, $byName['Anil Kumar'] ?? null);
+            $this->planSessionsForAnil($sarah, $byName['Anil Kumar'] ?? null);
+
+            return [
+                'appointments' => Appointment::query()->count() - $before['appointments'],
+                'invoices' => DB::table('invoices')->where('tenant_id', $tenant->id)->count() - $before['invoices'],
+                'patients' => Patient::query()->count() - $before['patients'],
+                'enquiries' => DB::table('enquiries')->where('tenant_id', $tenant->id)->count() - $before['enquiries'],
+                'assessments' => Assessment::query()->count() - $before['assessments'],
+            ];
+        });
+    }
+
+    /** Dr. Sarah's list for today, as on the dashboard, plus a walk-in registered this morning. */
+    private function sarahsDay(CarbonImmutable $today, User $sarah, Branch $kochi, Collection $byName): void
+    {
+        $services = Service::query()->get()->keyBy('code');
+        $rooms = Room::query()->where('branch_id', $kochi->id)->get();
+        $todays = [
+            ['09:00', 'Anil Kumar', 'POSTOP', AppointmentStatus::Completed],
+            ['10:00', 'Priya Nair', 'FOLLOW', AppointmentStatus::Confirmed],
+            ['11:30', 'Mohamed Rafi', 'FOLLOW', AppointmentStatus::Confirmed],
+            ['14:00', 'Sneha James', 'POSTOP', AppointmentStatus::Scheduled],
+            ['15:30', 'Vishal Menon', 'ASSESS', AppointmentStatus::Scheduled],
+        ];
+        foreach ($todays as $i => [$time, $name, $code, $status]) {
+            if (! $patient = $byName[$name] ?? null) {
+                continue;
+            }
+            $appointment = $this->book($patient, $sarah, $kochi, $today->setTimeFromTimeString($time), $services[$code], $rooms[$i % 2]);
+            if ($appointment) {
+                $this->advance($appointment, $status, $sarah);
+                $status === AppointmentStatus::Completed && $this->bill($appointment->refresh(), $sarah, 0);
+            }
+        }
+
+        $walkIn = $this->patients->create([
+            'first_name' => 'Rohan', 'last_name' => 'Pillai', 'gender' => 'male', 'date_of_birth' => '1989-02-14',
+            'phone' => '+91 98460 31415', 'city' => 'Kochi', 'occupation' => 'Bank Manager', 'referred_by' => 'Walk-in',
+            'medical_history' => 'Neck and upper back pain for 3 weeks, worse after long drives.',
+            'primary_branch_id' => $kochi->id, 'primary_practitioner_id' => $sarah->id,
+        ]);
+        $this->book($walkIn, $sarah, $kochi, $today->setTimeFromTimeString('17:00'), $services['ASSESS'], $rooms[0]);
+    }
+
+    /** Two leads from today: one from the website, one phone call with a follow-up due this evening. */
+    private function freshEnquiries(Branch $kochi, CarbonImmutable $today): void
+    {
+        $service = app(EnquiryService::class);
+        $reena = User::query()->where('email', 'reena@physio360.test')->first();
+        $rows = [
+            ['Lakshmi Nair', '+91 99470 12021', 'website', 'Shoulder pain after gym workouts', null],
+            ['Arun George', '+91 94460 77001', 'phone', 'Tennis elbow, asked about fees and evening slots', 'call'],
+        ];
+        foreach ($rows as [$name, $phone, $source, $interest, $stage]) {
+            if (Enquiry::query()->where('name', $name)->where('created_at', '>=', $today->subDays(7)->utc())->exists()) {
+                continue;
+            }
+            $enquiry = $service->create(['branch_id' => $kochi->id, 'name' => $name, 'phone' => $phone, 'source' => $source,
+                'interest' => $interest, 'assigned_to' => $reena?->id], $source === 'website' ? null : $reena?->id);
+            if ($stage === 'call') {
+                $service->logActivity($enquiry, 'call', 'Shared fees; will confirm a slot after checking with family.', $reena?->id,
+                    $today->setTime(18, 0)->utc());
+            }
+        }
+    }
+
+    /** A signed re-assessment for Anil so "first vs latest" shows real progress. */
+    private function reassessAnil(CarbonImmutable $today, User $sarah, ?Patient $anil): void
+    {
+        if (! $anil || Assessment::query()->where('patient_id', $anil->id)->count() !== 1) {
+            return;
+        }
+        $assessment = new Assessment([
+            'assessed_at' => $today->subDay()->setTime(10, 0)->utc(),
+            'chief_complaint' => 'Review at week 4 of the knee rehabilitation programme',
+            'history' => 'Walking without crutches. Mild ache after long walks; stairs comfortable.',
+            'pain_score' => 3,
+            'pain_location' => 'Right knee, anterior',
+            'findings' => [
+                'rom' => [['joint' => 'Knee (R)', 'movement' => 'Flexion', 'degrees' => 118], ['joint' => 'Knee (R)', 'movement' => 'Extension', 'degrees' => 0]],
+                'strength' => [['muscle' => 'Quadriceps (R)', 'grade' => '4/5'], ['muscle' => 'Hamstrings (R)', 'grade' => '4+/5']],
+                'special_tests' => [['name' => 'Lachman', 'result' => 'negative']],
+                'observations' => 'No effusion. Quadriceps lag resolved. Near-normal gait.',
+            ],
+            'diagnosis' => 'Post-operative ACL reconstruction (R), phase 3 rehabilitation',
+            'goals' => '125° flexion and single-leg squat control in 3 weeks; jogging at 4 months.',
+        ]);
+        $assessment->patient_id = $anil->id;
+        $assessment->practitioner_id = $sarah->id;
+        $assessment->status = NoteStatus::Draft;
+        $assessment->save();
+        $this->records->signAssessment($assessment, $sarah);
+    }
+
+    /**
+     * Signed session notes, linked to Anil's knee plan, for his recent completed
+     * visits, so the plan shows "N of 18 sessions". Older notes stay as they are:
+     * they are signed, and linking them would change their content hash.
+     */
+    private function planSessionsForAnil(User $sarah, ?Patient $anil): void
+    {
+        $plan = $anil ? TreatmentPlan::query()->where('patient_id', $anil->id)->where('status', 'active')->first() : null;
+        if (! $plan || ClinicalNote::query()->where('treatment_plan_id', $plan->id)->exists()) {
+            return;
+        }
+        $visits = Appointment::query()->where('patient_id', $anil->id)->where('status', AppointmentStatus::Completed)
+            ->where('starts_at', '>=', now()->subDays(21))->orderBy('starts_at')->limit(6)->get();
+        $sets = [
+            ['Manual therapy', 'Strengthening', 'Cold pack'],
+            ['Strengthening', 'Gait training', 'Stretching'],
+            ['Joint mobilisation', 'Strengthening', 'Balance training'],
+        ];
+        foreach ($visits as $i => $visit) {
+            $pain = max(2, 5 - intdiv($i, 2));
+            $note = new ClinicalNote([
+                'subjective' => "Pain {$pain}/10 on stairs. Doing home exercises most days.",
+                'objective' => 'Knee flexion '.(110 + $i * 2).'°, full extension. Single-leg stance 20 s.',
+                'assessment' => 'Steady progress in phase 3.',
+                'plan' => 'Progress closed-chain loading. Continue HEP.',
+                'pain_score' => $pain,
+                'treatments' => $sets[$i % 3],
+                'appointment_id' => $visit->id,
+                'treatment_plan_id' => $plan->id,
+            ]);
+            $note->patient_id = $anil->id;
+            $note->author_id = $sarah->id;
+            $note->status = NoteStatus::Draft;
+            $note->created_at = $visit->ends_at;
+            $note->save();
+            $this->records->signNote($note, $sarah);
         }
     }
 
@@ -568,8 +778,8 @@ class DemoSeeder extends Seeder
             'attendance_grace_minutes' => 10,
             'online_booking' => ['enabled' => true, 'mode' => 'request', 'min_lead_minutes' => 120, 'max_days_ahead' => 30, 'allow_practitioner_choice' => true,
                 'intro' => 'Book a physiotherapy session at Kochi or Trivandrum. We will confirm your appointment by phone or WhatsApp.'],
-            'invoice' => ['terms' => "Payment is due on the date of the session unless agreed otherwise.
-Package sessions are valid for the period stated and are non-transferable.",
+            'invoice' => ['terms' => 'Payment is due on the date of the session unless agreed otherwise.
+Package sessions are valid for the period stated and are non-transferable.',
                 'footer_note' => 'Thank you for choosing Physio360 Demo Clinic. Wishing you a speedy recovery!', 'signatory' => 'Dr. Sarah Mathew'],
             'payment_reminders' => ['enabled' => true, 'channel' => 'email', 'days_after_due' => [1, 7, 14], 'include_payment_link' => false],
         ])]);
@@ -708,5 +918,20 @@ Package sessions are valid for the period stated and are non-transferable.",
             'body' => 'We opened the Trivandrum branch. Patients there cannot choose it while booking in the patient app. What do we need to configure?',
         ]);
         $support->replyAsSysnac($ticket, PlatformAdmin::query()->firstOrFail(), "Hello Dr. Sarah,\n\nPatients can book at a branch once at least one physiotherapist has working hours there. Go to Staff & Resources → Working hours, choose the physiotherapist and add hours for Trivandrum.\n\nRegards,\nSYSNAC Support");
+    }
+
+    /** Example price list for the console; edit or replace it under Plans. */
+    private function samplePlans(): void
+    {
+        // SYSNAC's launch price list; more plans can be added in the console.
+        foreach ([
+            ['Custom', 'custom', 'Pay for the users you need. All features included.', 120_000, 'per_user', null],
+            ['Platinum', 'platinum', 'Up to 30 users. All features included.', 500_000, 'flat', 30],
+        ] as [$name, $code, $description, $price, $pricing, $staff]) {
+            SubscriptionPlan::query()->firstOrCreate(['code' => $code], [
+                'name' => $name, 'description' => $description, 'price_minor' => $price, 'pricing' => $pricing,
+                'billing_cycle' => 'monthly', 'max_branches' => null, 'max_staff' => $staff,
+            ]);
+        }
     }
 }

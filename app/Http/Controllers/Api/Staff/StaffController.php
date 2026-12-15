@@ -14,6 +14,7 @@ use App\Models\AuditLog;
 use App\Models\User;
 use App\Models\WorkingHour;
 use App\Services\Hr\StaffInsights;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -136,6 +137,10 @@ class StaffController extends Controller
         $password = $mode === 'password' ? $credentials['password'] : self::temporaryPassword();
 
         $user = DB::transaction(function () use ($data, $password, $mode) {
+            if ($data['is_active'] ?? true) {
+                app(SubscriptionService::class)->assertRoomFor($this->tenants->require(), 'staff');
+            }
+
             $user = new User(collect($data)->except(['role', 'branch_ids', 'email'])->all());
             $user->email = strtolower($data['email']);
             $user->password = $password;
@@ -175,6 +180,10 @@ class StaffController extends Controller
         }
 
         DB::transaction(function () use ($user, $data) {
+            if (! $user->is_active && filter_var($data['is_active'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                app(SubscriptionService::class)->assertRoomFor($this->tenants->require(), 'staff');
+            }
+
             $user->update(collect($data)->except(['role', 'branch_ids'])->all());
 
             if (isset($data['branch_ids'])) {

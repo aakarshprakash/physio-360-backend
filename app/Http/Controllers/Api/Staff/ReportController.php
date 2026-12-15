@@ -14,6 +14,7 @@ use App\Models\Invoice;
 use App\Models\Patient;
 use App\Models\Tenant;
 use App\Reports\ReportService;
+use App\Reports\TabularExport;
 use App\Support\Money;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
@@ -22,7 +23,8 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Gate;
-use Symfony\Component\HttpFoundation\StreamedResponse;
+use Illuminate\Validation\Rule;
+use Symfony\Component\HttpFoundation\Response;
 
 /**
  * @tags Staff · Dashboard & reports
@@ -62,7 +64,7 @@ class ReportController extends Controller
         if ($user->can('reports.view') || $user->can('billing.view')) {
             $payload['revenue_trend'] = $this->reports->dailySeries($tenant, $now->subDays(13)->startOfDay(), $now->startOfDay(), $branchIds);
         } else {
-            unset($payload['kpis']['revenue_month_minor'], $payload['kpis']['pending_payments']);
+            unset($payload['kpis']['revenue_month_minor'], $payload['kpis']['pending_payments'], $payload['kpis']['today']['revenue_minor']);
         }
 
         return response()->json(['data' => $payload]);
@@ -100,46 +102,69 @@ class ReportController extends Controller
     }
 
     /** CSV export of daily figures. */
-    public function exportSummary(Request $request, AuditLogger $audit): StreamedResponse
+    /** Daily figures for a date range as CSV, Excel or PDF (?format=csv|xlsx|pdf). */
+    public function exportSummary(Request $request, AuditLogger $audit): Response
     {
         Gate::authorize('reports.view');
+        $format = $this->format($request);
         [$from, $to, $branchIds] = $this->range($request);
         $tenant = $this->tenant();
-        $series = $this->reports->dailySeries($tenant, $from, $to, $branchIds);
-        $audit->record('exported', null, [], ['report' => 'daily_summary', 'from' => $from->toDateString(), 'to' => $to->toDateString()]);
+        $series = collect($this->reports->dailySeries($tenant, $from, $to, $branchIds));
+        $audit->record('exported', null, [], ['report' => 'daily_summary', 'format' => $format, 'from' => $from->toDateString(), 'to' => $to->toDateString()]);
 
-        return $this->csv("physio360-report-{$from->toDateString()}-{$to->toDateString()}.csv",
-            ['Date', 'Invoiced', 'Collected', 'Appointments', 'Completed', 'Cancelled', 'No-shows', 'New patients'],
-            collect($series)->map(fn ($d) => [
+        $cur = $tenant->currency_code;
+        $sum = fn (string $key) => (int) $series->sum($key);
+        $appointments = $sum('appointments_total');
+
+        return (new TabularExport(
+            tenant: $tenant,
+            basename: "physio360-report-{$from->toDateString()}-{$to->toDateString()}",
+            title: 'Clinic report',
+            header: ['Date', 'Invoiced', 'Collected', 'Appointments', 'Completed', 'Cancelled', 'No-shows', 'New patients'],
+            rows: $series->map(fn ($d) => [
                 $d['date'],
-                Money::toMajorString($d['invoiced_minor'], $tenant->currency_code),
-                Money::toMajorString($d['collected_minor'], $tenant->currency_code),
+                Money::toMajorString($d['invoiced_minor'], $cur),
+                Money::toMajorString($d['collected_minor'], $cur),
                 $d['appointments_total'], $d['appointments_completed'], $d['appointments_cancelled'], $d['appointments_no_show'], $d['new_patients'],
-            ]));
+            ])->all(),
+            numeric: [1, 2, 3, 4, 5, 6, 7],
+            subtitle: $from->format('d M Y').' to '.$to->format('d M Y'),
+            summary: [
+                'Invoiced' => Money::format($sum('invoiced_minor'), $cur),
+                'Collected' => Money::format($sum('collected_minor'), $cur),
+                'Appointments' => (string) $appointments,
+                'No-show rate' => ($appointments > 0 ? round($sum('appointments_no_show') / $appointments * 100, 1) : 0).'%',
+                'New patients' => (string) $sum('new_patients'),
+            ],
+            totals: ['Total', Money::toMajorString($sum('invoiced_minor'), $cur), Money::toMajorString($sum('collected_minor'), $cur), $appointments,
+                $sum('appointments_completed'), $sum('appointments_cancelled'), $sum('appointments_no_show'), $sum('new_patients')],
+        ))->download($format);
     }
 
     /** CSV export of patients (demographics only, no clinical fields). */
-    public function exportPatients(Request $request, AuditLogger $audit): StreamedResponse
+    public function exportPatients(Request $request, AuditLogger $audit): Response
     {
         Gate::authorize('reports.view');
-        $audit->record('exported', null, [], ['report' => 'patients']);
+        $format = $this->format($request);
+        $audit->record('exported', null, [], ['report' => 'patients', 'format' => $format]);
         $user = $request->user();
 
-        return $this->csv('physio360-patients.csv', ['MRN', 'First name', 'Last name', 'Gender', 'Date of birth', 'Phone', 'Email', 'City', 'Status', 'Registered'],
+        return (new TabularExport($this->tenant(), 'physio360-patients', 'Patients', ['MRN', 'First name', 'Last name', 'Gender', 'Date of birth', 'Phone', 'Email', 'City', 'Status', 'Registered'],
             Patient::query()->visibleTo($user)->orderBy('mrn')->lazy(500)->map(fn (Patient $p) => [
                 $p->mrn, $p->first_name, $p->last_name, $p->gender?->value, $p->date_of_birth?->toDateString(),
                 $p->phone, $p->email, $p->city, $p->status, $p->created_at->toDateString(),
-            ]));
+            ])))->download($format);
     }
 
-    public function exportInvoices(Request $request, AuditLogger $audit): StreamedResponse
+    public function exportInvoices(Request $request, AuditLogger $audit): Response
     {
         Gate::authorize('reports.view');
+        $format = $this->format($request);
         [$from, $to] = $this->range($request);
-        $audit->record('exported', null, [], ['report' => 'invoices', 'from' => $from->toDateString(), 'to' => $to->toDateString()]);
+        $audit->record('exported', null, [], ['report' => 'invoices', 'format' => $format, 'from' => $from->toDateString(), 'to' => $to->toDateString()]);
         $currency = $this->tenant()->currency_code;
 
-        return $this->csv("physio360-invoices-{$from->toDateString()}-{$to->toDateString()}.csv",
+        return (new TabularExport($this->tenant(), "physio360-invoices-{$from->toDateString()}-{$to->toDateString()}", 'Invoices',
             ['Number', 'Issue date', 'Patient', 'MRN', 'Status', 'Subtotal', 'Discount', 'Tax', 'Total', 'Credited', 'Paid', 'Balance'],
             Invoice::query()->visibleTo($request->user())
                 ->where('status', '!=', 'draft')
@@ -153,7 +178,10 @@ class ReportController extends Controller
                         $i->subtotal_minor, $i->discount_minor, $i->tax_minor, $i->total_minor,
                         $i->amount_credited_minor, $i->amount_paid_minor, $i->balance_minor,
                     ]),
-                ]));
+                ]),
+            numeric: [5, 6, 7, 8, 9, 10, 11],
+            subtitle: $from->format('d M Y').' to '.$to->format('d M Y'),
+        ))->download($format);
     }
 
     public function feedback(Request $request): AnonymousResourceCollection
@@ -221,25 +249,8 @@ class ReportController extends Controller
         return $this->tenants->require();
     }
 
-    /**
-     * Rows are lazy and consumed while streaming, i.e. after the tenant middleware
-     * has finished, so the tenant context is re-entered inside the callback.
-     */
-    private function csv(string $filename, array $header, iterable $rows): StreamedResponse
+    private function format(Request $request): string
     {
-        $tenant = $this->tenant();
-
-        return response()->streamDownload(function () use ($header, $rows, $tenant) {
-            $this->tenants->run($tenant, function () use ($header, $rows) {
-                $out = fopen('php://output', 'w');
-                fwrite($out, "\xEF\xBB\xBF"); // UTF-8 BOM so Excel opens Arabic/Indic text correctly
-                fputcsv($out, $header, escape: '');
-                foreach ($rows as $row) {
-                    // Neutralise spreadsheet formula injection.
-                    fputcsv($out, array_map(fn ($v) => is_string($v) && preg_match('/^[=+\-@\t\r]/', $v) ? "'".$v : $v, $row), escape: '');
-                }
-                fclose($out);
-            });
-        }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8', 'Cache-Control' => 'no-store, private']);
+        return $request->validate(['format' => ['nullable', Rule::in(TabularExport::FORMATS)]])['format'] ?? 'csv';
     }
 }

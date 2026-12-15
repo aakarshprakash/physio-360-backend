@@ -4,7 +4,7 @@ use App\Tenancy\BelongsToTenant;
 
 arch('no debugging or unsafe functions ship')
     ->preset()->php()
-    ->ignoring('App\Http\Controllers\Api\Staff\ReportController'); // fopen/fputcsv on php://output for CSV streaming
+    ->ignoring('App\Reports\TabularExport'); // fopen/fputcsv on php://output for CSV streaming
 
 arch('security preset')
     ->preset()->security()
@@ -19,6 +19,8 @@ arch('every tenant-owned model is tenant-scoped')
         'App\Models\Currency',       // reference data
         'App\Models\Tenant',         // the tenant itself
         'App\Models\PlatformAdmin',  // SYSNAC operators
+        'App\Models\SubscriptionPlan', // SYSNAC's price list
+        'App\Models\PlatformSetting', // SYSNAC's own settings
         'App\Models\AuditLog',       // tenant_id nullable; readers filter explicitly
         'App\Models\PersonalAccessToken', // owned by a user; the owner defines the tenant
     ]);

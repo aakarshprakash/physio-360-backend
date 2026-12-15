@@ -3,6 +3,7 @@
 use App\Exceptions\DomainRuleViolation;
 use App\Exceptions\ImmutableRecord;
 use App\Http\Middleware\EnforceAbsoluteSessionTimeout;
+use App\Http\Middleware\EnforceSubscription;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\SetTenantContext;
 use App\Services\Scheduling\SlotConflict;
@@ -30,7 +31,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->trustProxies(at: '*');
         $middleware->append(SecurityHeaders::class);
         $middleware->api(append: [EnforceAbsoluteSessionTimeout::class]);
-        $middleware->alias(['tenant' => SetTenantContext::class]);
+        $middleware->alias(['tenant' => SetTenantContext::class, 'subscription' => EnforceSubscription::class]);
 
         // Tenant context must exist before route-model binding resolves scoped models.
         $middleware->prependToPriorityList(SubstituteBindings::class, SetTenantContext::class);

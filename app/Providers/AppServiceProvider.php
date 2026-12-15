@@ -4,7 +4,6 @@ namespace App\Providers;
 
 use App\Models\PersonalAccessToken;
 use App\Models\PlatformAdmin;
-use Laravel\Sanctum\Sanctum;
 use App\Support\Database\BlueprintMacros;
 use App\Tenancy\TenantContext;
 use App\Tenancy\TenantlessEloquentUserProvider;
@@ -20,6 +19,7 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Validation\Rules\Password;
+use Laravel\Sanctum\Sanctum;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -57,6 +57,8 @@ class AppServiceProvider extends ServiceProvider
             Limit::perMinute(5)->by(strtolower((string) $request->input('email')).'|'.$request->ip()),
             Limit::perMinute(30)->by($request->ip()),
         ]);
+
+        RateLimiter::for('signup', fn (Request $request) => [Limit::perMinute(3)->by($request->ip()), Limit::perDay(10)->by($request->ip())]);
 
         RateLimiter::for('portal-booking', fn (Request $request) => Limit::perHour(20)->by('patient:'.Auth::guard('patient')->id()));
 

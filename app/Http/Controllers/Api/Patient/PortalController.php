@@ -39,6 +39,7 @@ use App\Services\Scheduling\AvailabilityService;
 use App\Services\Scheduling\BookingRequest;
 use App\Services\Scheduling\BookingService;
 use App\Services\Scheduling\SlotConflict;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -88,7 +89,8 @@ class PortalController extends Controller
         $tenant = $this->tenants->require();
 
         return response()->json(['data' => [
-            'booking_enabled' => (bool) $tenant->setting('portal_booking_enabled', true),
+            'booking_enabled' => (bool) $tenant->setting('portal_booking_enabled', true)
+                && ! app(SubscriptionService::class)->status($tenant)->isReadOnly(),
             'branches' => BranchResource::collection(Branch::query()->where('is_active', true)->orderBy('name')->get()),
             'services' => ServiceResource::collection(Service::query()->where('is_active', true)->orderBy('name')->get()),
             'practitioners' => User::query()->where('is_practitioner', true)->where('is_active', true)

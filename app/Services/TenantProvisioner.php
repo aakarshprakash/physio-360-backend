@@ -62,7 +62,7 @@ class TenantProvisioner
                 'locale' => $clinic['locale'] ?? 'en',
                 'status' => TenantStatus::Active,
                 'plan' => $clinic['plan'] ?? 'standard',
-                'trial_ends_at' => now()->addDays(14),
+                'trial_ends_at' => now()->addDays((int) config('physio.signup.trial_days', 30)),
                 'settings' => [
                     'portal_booking_enabled' => true,
                     'portal_min_lead_minutes' => 120,

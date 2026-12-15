@@ -1,0 +1,41 @@
+<?php
+
+namespace App\Services\Subscriptions;
+
+use App\Enums\SubscriptionState;
+
+/** Where a clinic stands today. */
+final readonly class SubscriptionStatus
+{
+    public function __construct(
+        public SubscriptionState $state,
+        public bool $isTrial = false,
+        public ?string $planName = null,
+        public ?string $endsOn = null,
+        public ?string $readOnlyFrom = null,
+        /** Days until the end date; negative once it has passed. */
+        public ?int $daysLeft = null,
+        public ?int $maxBranches = null,
+        public ?int $maxStaff = null,
+    ) {}
+
+    public function isReadOnly(): bool
+    {
+        return $this->state === SubscriptionState::Expired;
+    }
+
+    /** @return array{state: string, is_trial: bool, plan_name: string|null, ends_on: string|null, read_only_from: string|null, days_left: int|null, max_branches: int|null, max_staff: int|null} */
+    public function toArray(): array
+    {
+        return [
+            'state' => $this->state->value,
+            'is_trial' => $this->isTrial,
+            'plan_name' => $this->planName,
+            'ends_on' => $this->endsOn,
+            'read_only_from' => $this->readOnlyFrom,
+            'days_left' => $this->daysLeft,
+            'max_branches' => $this->maxBranches,
+            'max_staff' => $this->maxStaff,
+        ];
+    }
+}

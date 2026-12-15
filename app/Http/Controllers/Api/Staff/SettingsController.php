@@ -17,9 +17,12 @@ use App\Models\PackagePlan;
 use App\Models\Room;
 use App\Models\Service;
 use App\Models\Tenant;
+use App\Services\Subscriptions\SubscriptionService;
+use App\Tenancy\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -133,7 +136,15 @@ class SettingsController extends Controller
     public function storeBranch(Request $request): JsonResponse
     {
         Gate::authorize('settings.manage');
-        $branch = Branch::query()->create($this->branchData($request));
+        $data = $this->branchData($request);
+
+        $branch = DB::transaction(function () use ($data) {
+            if ($data['is_active'] ?? true) {
+                app(SubscriptionService::class)->assertRoomFor(app(TenantContext::class)->require(), 'branches');
+            }
+
+            return Branch::query()->create($data);
+        });
 
         // The creator should be able to work in the branch they just created.
         $request->user()->branches()->syncWithoutDetaching([$branch->id => ['tenant_id' => $branch->tenant_id]]);
@@ -144,7 +155,14 @@ class SettingsController extends Controller
     public function updateBranch(Request $request, Branch $branch): BranchResource
     {
         Gate::authorize('settings.manage');
-        $branch->update($this->branchData($request, $branch));
+        $data = $this->branchData($request, $branch);
+
+        DB::transaction(function () use ($branch, $data) {
+            if (! $branch->is_active && filter_var($data['is_active'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                app(SubscriptionService::class)->assertRoomFor(app(TenantContext::class)->require(), 'branches');
+            }
+            $branch->update($data);
+        });
 
         return new BranchResource($branch);
     }

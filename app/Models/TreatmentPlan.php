@@ -26,6 +26,8 @@ class TreatmentPlan extends Model
             'start_date' => 'date',
             'duration_weeks' => 'integer',
             'frequency_per_week' => 'integer',
+            'planned_sessions' => 'integer',
+            'completed_on' => 'date',
         ];
     }
 
@@ -37,6 +39,18 @@ class TreatmentPlan extends Model
     public function practitioner(): BelongsTo
     {
         return $this->belongsTo(User::class, 'practitioner_id');
+    }
+
+    /** Therapy sessions (progress notes) recorded against this plan. */
+    public function sessions(): HasMany
+    {
+        return $this->hasMany(ClinicalNote::class);
+    }
+
+    /** The session target: set explicitly, or weeks x sessions a week. */
+    public function targetSessions(): int
+    {
+        return $this->planned_sessions ?: $this->duration_weeks * $this->frequency_per_week;
     }
 
     public function exercises(): HasMany

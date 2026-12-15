@@ -29,6 +29,8 @@ class TreatmentPlanController extends Controller
 {
     private const RELATIONS = ['patient:id,first_name,last_name,mrn,primary_branch_id', 'practitioner:id,name', 'exercises.exercise'];
 
+    private const COUNTS = ['sessions'];
+
     /** All plans across patients (filterable). */
     public function index(Request $request): AnonymousResourceCollection
     {
@@ -51,7 +53,7 @@ class TreatmentPlanController extends Controller
                     ->where('title', 'like', '%'.$request->input('search').'%')
                     ->orWhereHas('patient', fn ($p) => $p->search($request->input('search')))))
                 ->with(['patient:id,first_name,last_name,mrn', 'practitioner:id,name'])
-                ->withCount('exercises')
+                ->withCount(['exercises', 'sessions'])
                 ->latest('start_date')
                 ->paginate(20)
         );
@@ -62,7 +64,7 @@ class TreatmentPlanController extends Controller
         Gate::authorize('viewClinical', $patient);
 
         return TreatmentPlanResource::collection(
-            TreatmentPlan::query()->where('patient_id', $patient->id)->with(self::RELATIONS)->latest('start_date')->get()
+            TreatmentPlan::query()->where('patient_id', $patient->id)->with(self::RELATIONS)->withCount(self::COUNTS)->latest('start_date')->get()
         );
     }
 
@@ -79,22 +81,29 @@ class TreatmentPlanController extends Controller
             $this->createExerciseRow($plan, $row, $i);
         }
 
-        return (new TreatmentPlanResource($plan->load(self::RELATIONS)))->response()->setStatusCode(201);
+        return (new TreatmentPlanResource($plan->load(self::RELATIONS)->loadCount(self::COUNTS)))->response()->setStatusCode(201);
     }
 
     public function show(TreatmentPlan $plan): TreatmentPlanResource
     {
         Gate::authorize('view', $plan);
 
-        return new TreatmentPlanResource($plan->load(self::RELATIONS));
+        return new TreatmentPlanResource($plan->load(self::RELATIONS)->loadCount(self::COUNTS));
     }
 
     public function update(Request $request, TreatmentPlan $plan): TreatmentPlanResource
     {
         Gate::authorize('update', $plan);
-        $plan->update($this->validatePlan($request));
+        $plan->fill($this->validatePlan($request));
+        // Discharge: remember when the course of treatment finished.
+        if ($plan->isDirty('status')) {
+            $plan->completed_on = $plan->status === TreatmentPlanStatus::Completed
+                ? now($request->user()->tenant->timezone)->toDateString()
+                : null;
+        }
+        $plan->save();
 
-        return new TreatmentPlanResource($plan->load(self::RELATIONS));
+        return new TreatmentPlanResource($plan->load(self::RELATIONS)->loadCount(self::COUNTS));
     }
 
     public function addExercise(Request $request, TreatmentPlan $plan): JsonResponse
@@ -187,7 +196,9 @@ class TreatmentPlanController extends Controller
             'start_date' => [$required, 'date'],
             'duration_weeks' => ['sometimes', 'integer', 'between:1,52'],
             'frequency_per_week' => ['sometimes', 'integer', 'between:1,7'],
+            'planned_sessions' => ['nullable', 'integer', 'between:1,200'],
             'status' => ['sometimes', Rule::enum(TreatmentPlanStatus::class)],
+            'outcome' => ['nullable', 'string', 'max:5000'],
             'notes' => ['nullable', 'string', 'max:2000'],
             'exercises' => ['sometimes', 'array', 'max:30'],
             'exercises.*.exercise_id' => ['required', 'integer', Rule::exists('exercises', 'id')->where('tenant_id', $request->user()->tenant_id)],

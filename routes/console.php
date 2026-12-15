@@ -10,8 +10,10 @@ use App\Reports\DailySummaryService;
 use App\Services\Billing\PackageService;
 use App\Services\Messaging\PaymentReminderService;
 use App\Services\Scheduling\BookingService;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
+use Database\Seeders\DemoSeeder;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Schedule;
@@ -75,6 +77,10 @@ Artisan::command('invoices:send-payment-reminders {--force : Send now instead of
         if (! $this->option('force') && (int) CarbonImmutable::now($tenant->timezone)->format('G') !== 10) {
             return;
         }
+        // A lapsed clinic is read-only, so nothing goes out in its name.
+        if (app(SubscriptionService::class)->status($tenant)->isReadOnly()) {
+            return;
+        }
         $sent += $reminders->sendScheduled($tenant);
     });
     $this->info("Sent {$sent} payment reminder(s).");
@@ -104,6 +110,24 @@ Artisan::command('platform:create-admin {email} {name} {--password=}', function 
         $this->warn("Generated password: {$password}");
     }
 })->purpose('Create or reset a SYSNAC console administrator');
+
+Artisan::command('demo:refresh {--force : Allow on a production install}', function () {
+    if (app()->isProduction() && ! $this->option('force')) {
+        $this->error('Refusing to add demo data in production. Pass --force on a demo or UAT server.');
+
+        return 1;
+    }
+    $added = app(DemoSeeder::class)->topUp();
+    if (! $added) {
+        $this->warn('No demo clinic (slug "demo") found.');
+
+        return 0;
+    }
+    $this->call('reports:summarize', ['--days' => 45]);
+    $this->info('Demo clinic brought up to date: '.collect($added)->map(fn ($n, $k) => "{$n} {$k}")->implode(', ').'.');
+
+    return 0;
+})->purpose('Add current demo activity (visits, bills, enquiries) to the demo clinic without removing anything');
 
 Schedule::command('appointments:send-reminders')->everyFifteenMinutes()->withoutOverlapping()->onOneServer();
 Schedule::command('reports:summarize')->hourly()->withoutOverlapping()->onOneServer();

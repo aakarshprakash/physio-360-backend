@@ -3,6 +3,8 @@
 use App\Http\Controllers\Api\Patient\PortalAuthController;
 use App\Http\Controllers\Api\Patient\PortalController;
 use App\Http\Controllers\Api\Platform\PlatformController;
+use App\Http\Controllers\Api\Platform\PlatformOrderController;
+use App\Http\Controllers\Api\Platform\PlatformSubscriptionController;
 use App\Http\Controllers\Api\Platform\PlatformSupportController;
 use App\Http\Controllers\Api\PublicBookingController;
 use App\Http\Controllers\Api\PublicEnquiryController;
@@ -21,6 +23,7 @@ use App\Http\Controllers\Api\Staff\MessageController;
 use App\Http\Controllers\Api\Staff\OnlineBookingController;
 use App\Http\Controllers\Api\Staff\PackageController;
 use App\Http\Controllers\Api\Staff\PatientController;
+use App\Http\Controllers\Api\Staff\PatientJourneyController;
 use App\Http\Controllers\Api\Staff\PatientTimelineController;
 use App\Http\Controllers\Api\Staff\PaymentReminderController;
 use App\Http\Controllers\Api\Staff\PayrollController;
@@ -29,6 +32,7 @@ use App\Http\Controllers\Api\Staff\ReceiptController;
 use App\Http\Controllers\Api\Staff\ReportController;
 use App\Http\Controllers\Api\Staff\SettingsController;
 use App\Http\Controllers\Api\Staff\StaffController;
+use App\Http\Controllers\Api\Staff\SubscriptionController;
 use App\Http\Controllers\Api\Staff\SupportController;
 use App\Http\Controllers\Api\Staff\TreatmentPlanController;
 use App\Http\Controllers\Api\WebhookController;
@@ -42,11 +46,12 @@ use Illuminate\Support\Facades\Route;
 Route::prefix('auth')->group(function () {
     Route::post('login', [AuthController::class, 'login'])->middleware('throttle:login');
     Route::post('token', [AuthController::class, 'token'])->middleware('throttle:login'); // mobile app
+    Route::post('signup', [AuthController::class, 'signup'])->middleware('throttle:signup');
     Route::post('forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:login');
     Route::post('reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:login');
 });
 
-Route::middleware(['auth:sanctum', 'tenant', 'throttle:api'])->group(function () {
+Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->group(function () {
     Route::post('auth/logout', [AuthController::class, 'logout']);
     Route::get('auth/me', [AuthController::class, 'me']);
     Route::put('auth/profile', [AuthController::class, 'updateProfile']);
@@ -158,6 +163,15 @@ Route::middleware(['auth:sanctum', 'tenant', 'throttle:api'])->group(function ()
     Route::get('patients/{patient}/prescriptions', [PrescriptionController::class, 'forPatient']);
     Route::post('patients/{patient}/prescriptions', [PrescriptionController::class, 'store']);
     Route::get('patients/{patient}/timeline', PatientTimelineController::class);
+    Route::get('patients/{patient}/journey', PatientJourneyController::class);
+
+    // The clinic's own SYSNAC plan (stays writable when the clinic is read-only, so it can renew)
+    Route::get('subscription', [SubscriptionController::class, 'show']);
+    Route::post('subscription/quote', [SubscriptionController::class, 'quote']);
+    Route::post('subscription/orders', [SubscriptionController::class, 'order'])->middleware('throttle:support');
+    Route::post('subscription/orders/{order}/refresh', [SubscriptionController::class, 'refresh']);
+    Route::post('subscription/orders/{order}/cancel', [SubscriptionController::class, 'cancel']);
+    Route::get('treatment-options', [ClinicalController::class, 'treatmentOptions']);
 
     // Messaging & payment reminders
     Route::get('messages', [MessageController::class, 'index']);
@@ -261,7 +275,7 @@ Route::prefix('patient')->group(function () {
     Route::post('auth/login', [PortalAuthController::class, 'login'])->middleware('throttle:login');
     Route::post('auth/activate', [PortalAuthController::class, 'activate'])->middleware('throttle:login');
 
-    Route::middleware(['auth:patient', 'tenant:patient', 'throttle:api'])->group(function () {
+    Route::middleware(['auth:patient', 'tenant:patient', 'subscription', 'throttle:api'])->group(function () {
         Route::post('auth/logout', [PortalAuthController::class, 'logout']);
         Route::get('me', [PortalController::class, 'me']);
         Route::get('catalog', [PortalController::class, 'catalog']);
@@ -300,6 +314,19 @@ Route::prefix('platform')->group(function () {
         Route::post('tenants', [PlatformController::class, 'createTenant']);
         Route::get('tenants/{tenant}', [PlatformController::class, 'showTenant']);
         Route::put('tenants/{tenant}', [PlatformController::class, 'updateTenant']);
+        Route::get('plans', [PlatformSubscriptionController::class, 'plans']);
+        Route::post('plans', [PlatformSubscriptionController::class, 'storePlan']);
+        Route::put('plans/{plan}', [PlatformSubscriptionController::class, 'updatePlan']);
+        Route::get('tenants/{tenant}/billing', [PlatformSubscriptionController::class, 'billing']);
+        Route::post('tenants/{tenant}/subscription', [PlatformSubscriptionController::class, 'subscribe']);
+        Route::post('tenants/{tenant}/subscription/renew', [PlatformSubscriptionController::class, 'renew']);
+        Route::post('tenants/{tenant}/payments', [PlatformSubscriptionController::class, 'storePayment']);
+        Route::post('payments/{payment}/void', [PlatformSubscriptionController::class, 'voidPayment'])->whereNumber('payment');
+        Route::get('orders', [PlatformOrderController::class, 'index']);
+        Route::post('orders/{order}/approve', [PlatformOrderController::class, 'approve'])->whereNumber('order');
+        Route::post('orders/{order}/reject', [PlatformOrderController::class, 'reject'])->whereNumber('order');
+        Route::get('payment-details', [PlatformOrderController::class, 'paymentDetails']);
+        Route::put('payment-details', [PlatformOrderController::class, 'updatePaymentDetails']);
         Route::get('audit-logs', [PlatformController::class, 'audit']);
         Route::get('support/tickets', [PlatformSupportController::class, 'index']);
         Route::get('support/tickets/{ticket}', [PlatformSupportController::class, 'show'])->whereNumber('ticket');
@@ -320,3 +347,4 @@ Route::prefix('public/clinics/{slug}')->group(function () {
 });
 
 Route::post('webhooks/razorpay/{slug}', [WebhookController::class, 'razorpay'])->middleware('throttle:webhooks');
+Route::post('webhooks/sysnac-razorpay', [WebhookController::class, 'subscription'])->middleware('throttle:webhooks');

@@ -121,7 +121,26 @@ class ReportService
             'active_patients' => ['value' => $active, 'change_pct' => $this->change($active, $activePrev)],
             'revenue_month_minor' => ['value' => $revenue, 'change_pct' => $this->change($revenue, $revenuePrev)],
             'pending_payments' => ['count' => (int) $pending->count, 'amount_minor' => (int) $pending->amount],
+            'today' => $this->todayFigures($tenant, $branches, $today) + ['revenue_minor' => $collected($today, $today->addDay())],
             'patient_progress' => $this->progressByWeek($tenant, $branches, $monthStart, $now),
+        ];
+    }
+
+    /** The day at a glance: sessions done and still to come, and new registrations. */
+    private function todayFigures(Tenant $tenant, array $branches, CarbonImmutable $today): array
+    {
+        $counts = $this->db()->table('appointments')
+            ->where('tenant_id', $tenant->id)->whereIn('branch_id', $branches)
+            ->where('starts_at', '>=', $today->utc())->where('starts_at', '<', $today->addDay()->utc())
+            ->selectRaw("SUM(status = 'completed') AS done, SUM(status IN ('scheduled','confirmed','checked_in','in_progress')) AS pending, SUM(status = 'no_show') AS no_show")
+            ->first();
+
+        return [
+            'sessions_done' => (int) ($counts->done ?? 0),
+            'pending' => (int) ($counts->pending ?? 0),
+            'no_show' => (int) ($counts->no_show ?? 0),
+            'new_patients' => $this->db()->table('patients')->where('tenant_id', $tenant->id)->whereIn('primary_branch_id', $branches)
+                ->whereNull('deleted_at')->where('created_at', '>=', $today->utc())->where('created_at', '<', $today->addDay()->utc())->count(),
         ];
     }
 

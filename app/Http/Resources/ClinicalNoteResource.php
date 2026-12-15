@@ -14,6 +14,11 @@ class ClinicalNoteResource extends Resource
             'id' => $this->id,
             'patient_id' => $this->patient_id,
             'appointment_id' => $this->appointment_id,
+            'treatment_plan_id' => $this->treatment_plan_id,
+            'treatment_plan' => $this->whenLoaded('treatmentPlan', fn () => $this->treatmentPlan ? ['id' => $this->treatmentPlan->id, 'title' => $this->treatmentPlan->title, 'planned_sessions' => $this->treatmentPlan->targetSessions()] : null),
+            /** Position of this session within its plan (1 = first). */
+            'session_number' => $this->resource->getAttributes()['session_number'] ?? null,
+            'treatments' => $this->treatments ?? [],
             'author' => $this->whenLoaded('author', fn () => ['id' => $this->author->id, 'name' => $this->author->name]),
             'subjective' => $this->subjective,
             'objective' => $this->objective,
