@@ -30,6 +30,8 @@ class PatientRequest extends FormRequest
             'allergies' => ['nullable', 'string', 'max:1000'],
             'notes' => ['nullable', 'string', 'max:2000'],
             'preferred_language' => ['nullable', 'in:en,ar,hi,ml,ta'],
+            'consent_given' => ['sometimes', 'boolean'],        // the patient has been given the privacy notice and agrees
+            'messaging_opted_out' => ['sometimes', 'boolean'],  // the patient does not want SMS / WhatsApp / email from the clinic
             'primary_branch_id' => [$required, 'integer', Rule::exists('branches', 'id')->where('tenant_id', $tenantId)],
             'primary_practitioner_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('tenant_id', $tenantId)->where('is_practitioner', true)],
             'status' => ['sometimes', 'in:active,inactive,discharged'],

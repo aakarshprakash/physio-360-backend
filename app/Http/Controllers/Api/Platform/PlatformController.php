@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Platform;
 
 use App\Audit\AuditLogger;
+use App\Auth\PlatformTwoFactor;
 use App\Enums\TenantStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\AuditLogResource;
@@ -33,19 +34,39 @@ class PlatformController extends Controller
 {
     public function __construct(private readonly AuditLogger $audit, private readonly SubscriptionService $subscriptions) {}
 
-    /** @unauthenticated */
-    public function login(Request $request): JsonResponse
+    /**
+     * First step: email and password. Signs nobody in; the answer says whether to ask for a code
+     * ("required") or to show the authenticator app setup first ("setup", with the secret and its QR code).
+     *
+     * @unauthenticated
+     */
+    public function login(Request $request, PlatformTwoFactor $twoFactor): JsonResponse
     {
         $credentials = $request->validate(['email' => ['required', 'email'], 'password' => ['required', 'string']]);
 
-        if (! Auth::guard('platform')->attempt(['email' => strtolower($credentials['email']), 'password' => $credentials['password']])) {
+        $guard = Auth::guard('platform');
+        if (! $guard->validate(['email' => strtolower($credentials['email']), 'password' => $credentials['password']])) {
             throw ValidationException::withMessages(['email' => __('auth.failed')]);
         }
+        /** @var PlatformAdmin $admin */
+        $admin = $guard->getLastAttempted();
 
+        return response()->json(['data' => $twoFactor->begin($request->session(), $admin)]);
+    }
+
+    /**
+     * Second step: the code from the authenticator app signs the operator in.
+     *
+     * @unauthenticated
+     */
+    public function twoFactor(Request $request, PlatformTwoFactor $twoFactor): JsonResponse
+    {
+        $data = $request->validate(['code' => ['required', 'string', 'regex:/^[0-9]{6}$/']]);
+        $admin = $twoFactor->verify($request->session(), $data['code']);
+
+        Auth::guard('platform')->login($admin);
         $request->session()->regenerate();
         $request->session()->put('authenticated_at', time());
-        /** @var PlatformAdmin $admin */
-        $admin = Auth::guard('platform')->user();
         $admin->forceFill(['last_login_at' => now()])->save();
         $this->audit->record('platform_login', $admin);
 
@@ -175,9 +196,10 @@ class PlatformController extends Controller
     {
         $data = $request->validate([
             'name' => ['sometimes', 'string', 'max:120'],
-            'status' => ['sometimes', Rule::enum(TenantStatus::class)],
+            'status' => ['sometimes', Rule::enum(TenantStatus::class)->except([TenantStatus::Closed])],
             'trial_ends_at' => ['nullable', 'date'],
         ]);
+        abort_if($tenant->status === TenantStatus::Closed, 422, 'This clinic closed its account and its data was erased. It cannot be reopened.');
 
         $tenant->update($data);
 

@@ -26,7 +26,7 @@ class SendAppointmentConfirmation implements ShouldQueue
     {
         $appointment = Appointment::query()->with(['patient', 'practitioner', 'branch', 'service', 'tenant'])->find($this->appointmentId);
 
-        if (! $appointment || ! $appointment->patient?->email) {
+        if (! $appointment || ! $appointment->patient?->email || $appointment->patient->messaging_opted_out_at) {
             return;
         }
 

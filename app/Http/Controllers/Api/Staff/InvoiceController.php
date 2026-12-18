@@ -15,6 +15,7 @@ use App\Models\Invoice;
 use App\Models\Patient;
 use App\Models\PatientPackage;
 use App\Models\Payment;
+use App\Policies\BranchAccess;
 use App\Services\Billing\InvoiceService;
 use App\Services\Billing\PackageService;
 use App\Services\Payments\RazorpayGateway;
@@ -37,6 +38,9 @@ use Symfony\Component\HttpFoundation\Response;
 class InvoiceController extends Controller
 {
     private const RELATIONS = ['patient:id,first_name,last_name,mrn', 'items', 'payments.receiver:id,name', 'creditNotes'];
+
+    /** Made up by the app per payment form: the same key twice records one payment. */
+    public const IDEMPOTENCY_KEY = ['nullable', 'string', 'regex:/^[A-Za-z0-9-]{16,36}$/'];
 
     public function __construct(private readonly InvoiceService $invoices) {}
 
@@ -85,7 +89,7 @@ class InvoiceController extends Controller
     public function store(InvoiceRequest $request): JsonResponse
     {
         Gate::authorize('create', Invoice::class);
-        abort_unless($request->user()->canAccessBranch($request->integer('branch_id')), 403);
+        $this->assertReachable($request);
 
         $invoice = $this->invoices->createDraft($request->validated(), $request->user()->id);
 
@@ -102,8 +106,17 @@ class InvoiceController extends Controller
     public function update(InvoiceRequest $request, Invoice $invoice): InvoiceResource
     {
         Gate::authorize('update', $invoice);
+        $this->assertReachable($request);
 
         return new InvoiceResource($this->invoices->updateDraft($invoice, $request->validated())->load(self::RELATIONS));
+    }
+
+    /** The branch and patient named in the request must be ones this person works with. */
+    private function assertReachable(InvoiceRequest $request): void
+    {
+        $user = $request->user();
+        abort_if($request->filled('branch_id') && ! $user->canAccessBranch($request->integer('branch_id')), 403);
+        abort_if($request->filled('patient_id') && ! BranchAccess::patient($user, Patient::query()->findOrFail($request->integer('patient_id'))), 403);
     }
 
     public function destroy(Invoice $invoice): JsonResponse
@@ -153,9 +166,11 @@ class InvoiceController extends Controller
             'reference' => ['nullable', 'string', 'max:128'],
             'notes' => ['nullable', 'string', 'max:500'],
             'received_at' => ['nullable', 'date', 'before_or_equal:now'],
+            'idempotency_key' => self::IDEMPOTENCY_KEY,
         ]);
 
         $payment = $this->invoices->recordPayment($invoice, $data['amount_minor'], PaymentMethod::from($data['method']), [
+            'idempotency_key' => $data['idempotency_key'] ?? null,
             'reference' => $data['reference'] ?? null,
             'notes' => $data['notes'] ?? null,
             'received_at' => $data['received_at'] ?? now(),
@@ -175,9 +190,10 @@ class InvoiceController extends Controller
             'amount_minor' => ['required', 'integer', 'min:1'],
             'method' => ['required', Rule::enum(PaymentMethod::class)],
             'reason' => ['required', 'string', 'max:255'],
+            'idempotency_key' => self::IDEMPOTENCY_KEY,
         ]);
 
-        $payment = $this->invoices->refund($invoice, $data['amount_minor'], PaymentMethod::from($data['method']), $data['reason'], $request->user()->id);
+        $payment = $this->invoices->refund($invoice, $data['amount_minor'], PaymentMethod::from($data['method']), $data['reason'], $request->user()->id, $data['idempotency_key'] ?? null);
 
         return response()->json([
             'data' => new PaymentResource($payment),
@@ -304,9 +320,11 @@ class InvoiceController extends Controller
             ->where('completed_at', '>=', now()->subDays(60))
             ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('invoice_items')
                 ->join('invoices', 'invoices.id', '=', 'invoice_items.invoice_id')
+                ->whereColumn('invoice_items.tenant_id', 'appointments.tenant_id') // the index starts with tenant_id
                 ->whereColumn('invoice_items.appointment_id', 'appointments.id')
                 ->where('invoices.status', '!=', 'void'))
             ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('package_ledger_entries')
+                ->whereColumn('package_ledger_entries.tenant_id', 'appointments.tenant_id')
                 ->whereColumn('package_ledger_entries.appointment_id', 'appointments.id'))
             ->with(['patient:id,first_name,last_name,mrn', 'practitioner:id,name,color', 'service:id,name,color,price_minor'])
             ->latest('starts_at')

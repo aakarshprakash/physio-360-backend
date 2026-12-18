@@ -22,6 +22,11 @@ class EnforceAbsoluteSessionTimeout
         $authenticatedAt = $request->session()->get('authenticated_at');
         $limit = (int) config('auth.absolute_timeout') * 60;
 
+        // A "remember me" cookie opens a session without going through login: start its clock now.
+        if (! $authenticatedAt && auth()->guard('web')->check()) {
+            $request->session()->put('authenticated_at', time());
+        }
+
         if ($authenticatedAt && (time() - (int) $authenticatedAt) > $limit) {
             foreach (['web', 'patient', 'platform'] as $guard) {
                 auth()->guard($guard)->logout();

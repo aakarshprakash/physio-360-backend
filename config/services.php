@@ -36,6 +36,16 @@ return [
         'webhook_secret' => env('SYSNAC_RAZORPAY_WEBHOOK_SECRET'),
     ],
 
+    // SYSNAC's self-hosted UPI Gateway (INR plans). Preferred over Razorpay when set.
+    'upi_gateway' => [
+        'base_url' => env('UPI_GATEWAY_URL'),
+        'api_key' => env('UPI_GATEWAY_API_KEY'),
+        'api_secret' => env('UPI_GATEWAY_API_SECRET'),
+        'webhook_secret' => env('UPI_GATEWAY_WEBHOOK_SECRET'),
+        // Sandbox "paid" orders activate real plans only when this is true. Keep it false in production.
+        'allow_test' => (bool) env('UPI_GATEWAY_ALLOW_TEST', false),
+    ],
+
     'slack' => [
         'notifications' => [
             'bot_user_oauth_token' => env('SLACK_BOT_USER_OAUTH_TOKEN'),

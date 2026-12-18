@@ -10,12 +10,12 @@ class PlatformAdmin extends Authenticatable
 {
     use HasFactory;
 
-    protected $guarded = ['id', 'password', 'remember_token'];
+    protected $guarded = ['id', 'password', 'remember_token', 'two_factor_secret', 'two_factor_last_step'];
 
-    protected $hidden = ['password', 'remember_token'];
+    protected $hidden = ['password', 'remember_token', 'two_factor_secret', 'two_factor_last_step'];
 
     protected function casts(): array
     {
-        return ['password' => 'hashed', 'last_login_at' => 'datetime'];
+        return ['password' => 'hashed', 'last_login_at' => 'datetime', 'two_factor_secret' => 'encrypted', 'two_factor_last_step' => 'integer'];
     }
 }

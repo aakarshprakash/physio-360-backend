@@ -15,6 +15,7 @@ use App\Models\Patient;
 use App\Models\Tenant;
 use App\Reports\ReportService;
 use App\Reports\TabularExport;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Support\Money;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
@@ -188,8 +189,11 @@ class ReportController extends Controller
     {
         abort_unless($request->user()->canAny(['reports.view', 'clinical.view']), 403);
 
+        $branchIds = $request->user()->accessibleBranchIds();
+
         return FeedbackResource::collection(
             Feedback::query()
+                ->when($branchIds !== null, fn ($q) => $q->whereHas('appointment', fn ($a) => $a->whereIn('branch_id', $branchIds)))
                 ->when($request->filled('practitioner_id'), fn ($q) => $q->where('practitioner_id', $request->integer('practitioner_id')))
                 ->with(['patient:id,first_name,last_name', 'practitioner:id,name'])
                 ->latest()
@@ -208,9 +212,13 @@ class ReportController extends Controller
             'event' => ['nullable', 'string', 'max:48'],
         ]);
 
+        // "Basic" audit logs (Growth) cover the last 30 days; "advanced" (Pro) the whole history.
+        $basic = app(SubscriptionService::class)->entitlements($this->tenant())->level('audit_logs') === 'basic';
+
         return AuditLogResource::collection(
             AuditLog::query()
                 ->where('tenant_id', $request->user()->tenant_id)
+                ->when($basic, fn ($q) => $q->where('created_at', '>=', now()->subDays(30)))
                 ->when($request->filled('auditable_type'), fn ($q) => $q->where('auditable_type', $request->input('auditable_type')))
                 ->when($request->filled('auditable_id'), fn ($q) => $q->where('auditable_id', $request->integer('auditable_id')))
                 ->when($request->filled('actor_id'), fn ($q) => $q->where('actor_type', 'user')->where('actor_id', $request->integer('actor_id')))

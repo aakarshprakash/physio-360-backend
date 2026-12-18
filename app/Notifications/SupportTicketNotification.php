@@ -3,6 +3,7 @@
 namespace App\Notifications;
 
 use App\Models\SupportTicket;
+use App\Services\Mail\SmtpMailManager;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
@@ -37,6 +38,7 @@ class SupportTicketNotification extends Notification
         $portal = rtrim(config('app.frontend_url'), '/');
 
         return (new MailMessage)
+            ->mailer(SmtpMailManager::PLATFORM) // a clinic must reach support even when its own mail server is broken
             ->subject($subject)
             ->line("Category: {$t->category} · Priority: {$t->priority}")
             ->line($this->body)

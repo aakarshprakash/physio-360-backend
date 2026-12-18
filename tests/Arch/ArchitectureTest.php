@@ -20,6 +20,7 @@ arch('every tenant-owned model is tenant-scoped')
         'App\Models\Tenant',         // the tenant itself
         'App\Models\PlatformAdmin',  // SYSNAC operators
         'App\Models\SubscriptionPlan', // SYSNAC's price list
+        'App\Models\SubscriptionAddon', // SYSNAC's add-on price list
         'App\Models\PlatformSetting', // SYSNAC's own settings
         'App\Models\AuditLog',       // tenant_id nullable; readers filter explicitly
         'App\Models\PersonalAccessToken', // owned by a user; the owner defines the tenant

@@ -6,6 +6,7 @@ use App\Audit\AuditLogger;
 use App\Http\Controllers\Controller;
 use App\Models\Patient;
 use App\Models\Tenant;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Support\BlindIndex;
 use App\Tenancy\TenantContext;
 use App\Tenancy\TenantScope;
@@ -36,6 +37,7 @@ class PortalAuthController extends Controller
         ]);
 
         $tenant = $this->activeTenant($data['clinic']);
+        $this->assertPortalAvailable($tenant);
         $patient = $tenant ? $this->patientQuery($tenant)->where('email_index', BlindIndex::email($data['email']))->first() : null;
 
         // Constant-ish work whether or not the account exists.
@@ -64,6 +66,7 @@ class PortalAuthController extends Controller
         ]);
 
         $tenant = $this->activeTenant($data['clinic']);
+        $this->assertPortalAvailable($tenant);
         $patient = $tenant ? $this->patientQuery($tenant)
             ->where('portal_invite_token_hash', hash('sha256', $data['token']))
             ->where('portal_invite_expires_at', '>', now())
@@ -98,7 +101,18 @@ class PortalAuthController extends Controller
         $tenant = $this->activeTenant($slug);
         abort_unless($tenant, 404);
 
-        return response()->json(['data' => ['name' => $tenant->name, 'slug' => $tenant->slug, 'locale' => $tenant->locale]]);
+        return response()->json(['data' => [
+            'name' => $tenant->name, 'slug' => $tenant->slug, 'locale' => $tenant->locale,
+            'portal_available' => app(SubscriptionService::class)->entitlements($tenant)->allows('patient_portal'),
+        ]]);
+    }
+
+    /** The patient app (web and mobile) is part of the Patient Portal entitlement. */
+    private function assertPortalAvailable(?Tenant $tenant): void
+    {
+        if ($tenant && ! app(SubscriptionService::class)->entitlements($tenant)->allows('patient_portal')) {
+            throw ValidationException::withMessages(['email' => 'Online services for this clinic are unavailable at the moment. Please contact the clinic.']);
+        }
     }
 
     private function startSession(Request $request, Tenant $tenant, Patient $patient): JsonResponse

@@ -32,6 +32,11 @@ class PatientPolicy
         return $user->can('patients.delete') && BranchAccess::patient($user, $patient);
     }
 
+    public function erase(User $user, Patient $patient): bool
+    {
+        return $user->can('patients.erase') && BranchAccess::patient($user, $patient);
+    }
+
     /** Clinical records of this patient (notes, assessments, plans, progress, documents). */
     public function viewClinical(User $user, Patient $patient): bool
     {

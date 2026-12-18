@@ -4,6 +4,8 @@ namespace App\Providers;
 
 use App\Models\PersonalAccessToken;
 use App\Models\PlatformAdmin;
+use App\Reports\StaleSummaries;
+use App\Services\Mail\SmtpMailManager;
 use App\Support\Database\BlueprintMacros;
 use App\Tenancy\TenantContext;
 use App\Tenancy\TenantlessEloquentUserProvider;
@@ -26,6 +28,7 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->scoped(TenantContext::class);
+        $this->app->extend('mail.manager', fn ($manager, $app) => new SmtpMailManager($app)); // mail servers set up in the app
     }
 
     public function boot(): void
@@ -44,29 +47,38 @@ class AppServiceProvider extends ServiceProvider
         ResetPassword::createUrlUsing(fn ($user, string $token) => rtrim(config('app.frontend_url'), '/')
             .'/reset-password?token='.$token.'&email='.urlencode($user->email));
 
+        StaleSummaries::register();
         $this->configureRateLimiting();
         $this->configureApiDocs();
     }
 
     private function configureRateLimiting(): void
     {
-        RateLimiter::for('api', fn (Request $request) => Limit::perMinute(240)->by($request->user()?->id ?: $request->ip()));
+        // The class keeps staff #5, patient #5 and console admin #5 in separate buckets.
+        RateLimiter::for('api', fn (Request $request) => Limit::perMinute(240)->by(($user = $request->user()) ? $user::class.':'.$user->id : $request->ip()));
 
-        // Credential endpoints: per account+IP and per IP, to slow both targeted and spray attacks.
-        RateLimiter::for('login', fn (Request $request) => [
-            Limit::perMinute(5)->by(strtolower((string) $request->input('email')).'|'.$request->ip()),
-            Limit::perMinute(30)->by($request->ip()),
-        ]);
+        // Credential endpoints: per account+IP and per IP, to slow both targeted and spray attacks, and per
+        // account alone so that changing (or faking) the address does not buy unlimited guesses.
+        RateLimiter::for('login', function (Request $request) {
+            $email = strtolower((string) $request->string('email'));
+
+            return array_filter([
+                Limit::perMinute(5)->by($email.'|'.$request->ip()),
+                Limit::perMinute(30)->by($request->ip()),
+                $email !== '' ? Limit::perHour(100)->by('account:'.$email) : null,
+            ]);
+        });
 
         RateLimiter::for('signup', fn (Request $request) => [Limit::perMinute(3)->by($request->ip()), Limit::perDay(10)->by($request->ip())]);
 
         RateLimiter::for('portal-booking', fn (Request $request) => Limit::perHour(20)->by('patient:'.Auth::guard('patient')->id()));
 
-        RateLimiter::for('public-enquiry', fn (Request $request) => [Limit::perMinute(3)->by($request->ip()), Limit::perDay(30)->by($request->ip())]);
+        // Public forms are also limited per clinic, so a flood from many addresses cannot bury its inbox.
+        RateLimiter::for('public-enquiry', fn (Request $request) => [Limit::perMinute(3)->by($request->ip()), Limit::perDay(30)->by($request->ip()), Limit::perHour(120)->by('clinic:'.$request->route('slug'))]);
 
         // Public booking page: generous reads (slot browsing), tight writes.
         RateLimiter::for('public-booking-read', fn (Request $request) => Limit::perMinute(90)->by($request->ip()));
-        RateLimiter::for('public-booking', fn (Request $request) => [Limit::perMinute(4)->by($request->ip()), Limit::perDay(25)->by($request->ip())]);
+        RateLimiter::for('public-booking', fn (Request $request) => [Limit::perMinute(4)->by($request->ip()), Limit::perDay(25)->by($request->ip()), Limit::perHour(120)->by('clinic:'.$request->route('slug'))]);
 
         RateLimiter::for('webhooks', fn (Request $request) => Limit::perMinute(120)->by($request->ip()));
 

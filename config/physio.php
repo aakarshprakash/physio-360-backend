@@ -25,7 +25,24 @@ return [
     */
     'signup' => [
         'enabled' => (bool) env('SELF_SIGNUP_ENABLED', true),
-        'trial_days' => (int) env('TRIAL_DAYS', 30),
+        'trial_days' => (int) env('TRIAL_DAYS', 14),
+    ],
+
+    /*
+    | SYSNAC's own subscription invoices. Plan and add-on prices are before
+    | tax; set the rate here once the tax treatment is confirmed.
+    */
+    'billing' => [
+        'tax_percent' => (float) env('SUBSCRIPTION_TAX_PERCENT', 0),
+    ],
+
+    /*
+    | Messages staff may send from the app in 24 hours, per clinic. Anyone can
+    | start a trial, so trials get far less: email goes out in SYSNAC's name.
+    */
+    'messaging' => [
+        'daily_limit' => (int) env('MESSAGES_DAILY_LIMIT', 2000),
+        'trial_daily_limit' => (int) env('MESSAGES_TRIAL_DAILY_LIMIT', 50),
     ],
 
     'twilio' => [

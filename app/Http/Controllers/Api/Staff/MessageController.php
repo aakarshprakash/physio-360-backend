@@ -11,6 +11,7 @@ use App\Http\Resources\MessageTemplateResource;
 use App\Models\Message;
 use App\Models\MessageTemplate;
 use App\Models\Patient;
+use App\Models\Tenant;
 use App\Services\Messaging\MessageComposer;
 use App\Services\Messaging\Messenger;
 use Illuminate\Http\JsonResponse;
@@ -93,6 +94,7 @@ class MessageController extends Controller
         ]);
 
         $user = $request->user();
+        $this->assertWithinDailyLimit($user->tenant, count($data['patient_ids']));
         $channel = MessageChannel::from($data['channel']);
         $template = isset($data['template_id']) ? MessageTemplate::query()->find($data['template_id']) : null;
         $body = $data['body'] ?? $template->body;
@@ -167,6 +169,16 @@ class MessageController extends Controller
         $this->keepSingleDefault($template);
 
         return new MessageTemplateResource($template);
+    }
+
+    private function assertWithinDailyLimit(Tenant $tenant, int $adding): void
+    {
+        $limit = (int) config($tenant->plan === 'trial' ? 'physio.messaging.trial_daily_limit' : 'physio.messaging.daily_limit');
+        $sent = Message::query()->whereNotNull('sent_by')->where('created_at', '>', now()->subDay())->count();
+
+        if ($sent + $adding > $limit) {
+            throw new DomainRuleViolation("Your clinic can send {$limit} messages in 24 hours and has sent {$sent}. Please try again tomorrow or choose fewer patients.", 'message_limit', ['limit' => $limit, 'sent' => $sent]);
+        }
     }
 
     /** @return array{sms: bool, whatsapp: bool, email: bool} */

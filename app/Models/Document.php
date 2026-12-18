@@ -18,6 +18,8 @@ class Document extends Model
 
     protected $auditExclude = ['path'];
 
+    protected $auditRedact = ['original_name']; // file names often carry the patient's name
+
     protected function casts(): array
     {
         return ['size' => 'integer'];

@@ -125,6 +125,8 @@ class EnquiryService
                     'phone' => $locked->phone,
                     'email' => $locked->email,
                     'primary_branch_id' => $locked->branch_id,
+                    'privacy_consent_at' => $locked->privacy_consent_at,
+                    'privacy_notice_version' => $locked->privacy_notice_version,
                     'referred_by' => 'Enquiry ('.str_replace('_', ' ', $locked->source).')',
                     'notes' => $locked->interest,
                 ], array_filter($patientData, fn ($v) => $v !== null && $v !== '')));

@@ -21,6 +21,7 @@ return [
         'web' => [
             'driver' => 'session',
             'provider' => 'users',
+            'remember' => 60 * 24 * 14, // "Keep me signed in" lasts two weeks, not Laravel's 400 days
         ],
         'patient' => [
             'driver' => 'session',

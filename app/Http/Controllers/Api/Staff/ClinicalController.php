@@ -235,6 +235,7 @@ class ClinicalController extends Controller
     /** Treatments to offer as quick choices: the common list plus this clinic's own recent ones. */
     public function treatmentOptions(): JsonResponse
     {
+        Gate::authorize('clinical.view');
         $used = ClinicalNote::query()->whereNotNull('treatments')->latest('id')->limit(300)->pluck('treatments')
             ->flatten()->countBy()->sortDesc()->keys();
 

@@ -18,10 +18,11 @@ class SubscriptionOrder extends Model
 
     /** Mirrors column defaults so fresh models are complete under strict mode. */
     protected $attributes = [
-        'status' => 'pending', 'seats' => null, 'reference' => null, 'note' => null,
+        'status' => 'pending', 'gateway' => null, 'seats' => null, 'reference' => null, 'note' => null,
         'gateway_link_id' => null, 'gateway_link_url' => null, 'gateway_payment_id' => null,
         'reviewed_by' => null, 'reviewed_at' => null, 'review_note' => null,
         'tenant_subscription_id' => null, 'subscription_payment_id' => null,
+        'kind' => 'plan', 'addons' => null, 'tax_minor' => 0,
     ];
 
     protected $guarded = ['id'];
@@ -31,6 +32,8 @@ class SubscriptionOrder extends Model
         return [
             'seats' => 'integer',
             'amount_minor' => 'integer',
+            'tax_minor' => 'integer',
+            'addons' => 'array',
             'billing_cycle' => BillingCycle::class,
             'reviewed_at' => 'datetime',
         ];

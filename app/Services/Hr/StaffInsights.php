@@ -11,6 +11,7 @@ use App\Models\Feedback;
 use App\Models\InvoiceItem;
 use App\Models\LeaveRequest;
 use App\Models\User;
+use App\Reports\ReportService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
@@ -112,7 +113,8 @@ class StaffInsights
             ->where('appointments.practitioner_id', $user->id)
             ->whereIn('invoices.status', [InvoiceStatus::Posted->value, InvoiceStatus::Credited->value])
             ->whereBetween('invoices.issue_date', [$from->toDateString(), $to->toDateString()])
-            ->sum('invoice_items.total_minor');
+            ->selectRaw(ReportService::ITEMS_NET_OF_CREDITS.' AS net')
+            ->value('net');
 
         $ratings = Feedback::query()->where('practitioner_id', $user->id);
         $ratingCount = (clone $ratings)->count();

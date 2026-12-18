@@ -18,8 +18,8 @@ use Illuminate\Support\Facades\DB;
  * Monthly payroll. A run computes one payslip per active staff member with a
  * salary structure:
  *
- *   loss-of-pay days = unpaid approved leave + days marked absent (half day = 0.5)
- *   paid days        = working days − loss-of-pay days
+ *   loss-of-pay days = unpaid approved leave + absences no leave covers (half day = 0.5)
+ *   paid days        = working days since joining − loss-of-pay days
  *   earnings         = basic and each allowance × paid days / working days
  *   deductions       = fixed amounts from the structure (plus manual lines)
  *
@@ -129,30 +129,24 @@ class PayrollService
         });
     }
 
-    /** Loss-of-pay days for one person in a month (unpaid leave + absences on working days). */
-    public function lossOfPayDays(int $userId, CarbonImmutable $month): float
+    /**
+     * Loss-of-pay days for one person between two dates: unpaid leave, plus any absence that leave does
+     * not cover. Counted per working day, so a day that is both on leave and marked absent is lost once.
+     */
+    private function lossOfPayDays(int $userId, CarbonImmutable $from, CarbonImmutable $to): float
     {
-        $from = $month->startOfMonth();
-        $to = $month->endOfMonth()->startOfDay();
-        $lop = 0.0;
-
-        foreach ($this->leave->between($from, $to, [$userId])[$userId] ?? [] as $date => $leave) {
-            if (! $leave['paid'] && $this->calendar->isWorkingDay(CarbonImmutable::parse($date))) {
-                $lop += $leave['half_day'] ? 0.5 : 1.0;
-            }
-        }
-
-        $absences = AttendanceRecord::query()
+        $leave = $this->leave->between($from, $to, [$userId])[$userId] ?? [];
+        $absent = AttendanceRecord::query()
             ->where('user_id', $userId)
             ->whereBetween('work_date', [$from->toDateString(), $to->toDateString()])
             ->whereIn('status', [AttendanceStatus::Absent, AttendanceStatus::HalfDay])
-            ->get(['status']);
+            ->get(['work_date', 'status'])
+            ->mapWithKeys(fn (AttendanceRecord $r) => [$r->work_date->toDateString() => $r->status === AttendanceStatus::HalfDay ? 0.5 : 1.0]);
 
-        foreach ($absences as $record) {
-            $lop += $record->status === AttendanceStatus::HalfDay ? 0.5 : 1.0;
-        }
-
-        return $lop;
+        return (float) collect($leave)->keys()->merge($absent->keys())->unique()
+            ->filter(fn (string $date) => $this->calendar->isWorkingDay(CarbonImmutable::parse($date)))
+            ->sum(fn (string $date) => ($leave[$date]['unpaid_days'] ?? 0.0)
+                + max(0.0, ($absent[$date] ?? 0.0) - ($leave[$date]['days'] ?? 0.0)));
     }
 
     private function generatePayslips(PayrollRun $run, CarbonImmutable $month): void
@@ -161,12 +155,19 @@ class PayrollService
 
         SalaryStructure::query()
             ->whereDate('effective_from', '<=', $month->endOfMonth()->toDateString())
-            ->whereHas('user', fn ($q) => $q->where('is_active', true))
-            ->with('user:id,name')
+            ->whereHas('user', fn ($q) => $q->where('is_active', true)
+                ->where(fn ($w) => $w->whereNull('joined_on')->orWhere('joined_on', '<=', $month->endOfMonth()->toDateString())))
+            ->with('user:id,name,joined_on')
             ->orderBy('user_id')
             ->each(function (SalaryStructure $structure) use ($run, $month, $working) {
-                $lop = min((float) $working, $this->lossOfPayDays($structure->user_id, $month));
-                $paid = max(0.0, $working - $lop);
+                // Someone who joined during the month is paid from that day.
+                $to = $month->endOfMonth()->startOfDay();
+                $joined = $structure->user->joined_on ? CarbonImmutable::parse($structure->user->joined_on->toDateString()) : null;
+                $from = $joined?->greaterThan($month->startOfMonth()) ? $joined : $month->startOfMonth();
+                $employed = $joined ? $this->calendar->workingDaysBetween($from, $to) : $working;
+
+                $lop = min((float) $employed, $this->lossOfPayDays($structure->user_id, $from, $to));
+                $paid = $employed - $lop;
                 $prorate = fn (int $amount) => $working > 0 ? (int) round($amount * $paid / $working) : $amount;
 
                 $earnings = [['name' => 'Basic', 'amount_minor' => $prorate($structure->basic_minor)]];
@@ -223,6 +224,28 @@ class PayrollService
         }
 
         return $locked;
+    }
+
+    /**
+     * Last month and this month, when this person has a salary and payroll is not finalised yet. Payroll
+     * skips deactivated staff, so deactivating them before that leaves them without a payslip.
+     *
+     * @return list<string> "YYYY-MM"
+     */
+    public function monthsDue(User $user): array
+    {
+        $salary = SalaryStructure::query()->where('user_id', $user->id)->first();
+        if (! $salary) {
+            return [];
+        }
+        $month = CarbonImmutable::now($this->context->require()->timezone)->startOfMonth();
+        $finalised = PayrollRun::query()->where('status', '!=', PayrollStatus::Draft)->pluck('period')->all();
+
+        return collect([$month->subMonth(), $month])
+            ->filter(fn (CarbonImmutable $m) => $salary->effective_from->toDateString() <= $m->endOfMonth()->toDateString()
+                && (! $user->joined_on || $user->joined_on->toDateString() <= $m->endOfMonth()->toDateString()))
+            ->map(fn (CarbonImmutable $m) => $m->format('Y-m'))
+            ->diff($finalised)->values()->all();
     }
 
     /** Staff who would be included (for the "missing salary structure" hint). */

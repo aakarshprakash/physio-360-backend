@@ -29,7 +29,6 @@ use App\Models\ProgressEntry;
 use App\Models\Room;
 use App\Models\SalaryStructure;
 use App\Models\Service;
-use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\TreatmentPlan;
 use App\Models\User;
@@ -923,15 +922,7 @@ Package sessions are valid for the period stated and are non-transferable.',
     /** Example price list for the console; edit or replace it under Plans. */
     private function samplePlans(): void
     {
-        // SYSNAC's launch price list; more plans can be added in the console.
-        foreach ([
-            ['Custom', 'custom', 'Pay for the users you need. All features included.', 120_000, 'per_user', null],
-            ['Platinum', 'platinum', 'Up to 30 users. All features included.', 500_000, 'flat', 30],
-        ] as [$name, $code, $description, $price, $pricing, $staff]) {
-            SubscriptionPlan::query()->firstOrCreate(['code' => $code], [
-                'name' => $name, 'description' => $description, 'price_minor' => $price, 'pricing' => $pricing,
-                'billing_cycle' => 'monthly', 'max_branches' => null, 'max_staff' => $staff,
-            ]);
-        }
+        // SYSNAC's price list from the pricing specification; plans and add-ons can be edited in the console.
+        $this->call(SubscriptionCatalogueSeeder::class);
     }
 }

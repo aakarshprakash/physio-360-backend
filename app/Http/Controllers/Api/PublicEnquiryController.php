@@ -34,6 +34,7 @@ class PublicEnquiryController extends Controller
             'message' => ['nullable', 'string', 'max:1000'],
             'preferred_contact_time' => ['nullable', 'string', 'max:64'],
             'branch_code' => ['nullable', 'string', 'max:12'],
+            'consent' => ['accepted'], // agreement to the clinic's privacy notice
             'website' => ['nullable', 'max:0'], // honeypot: real users never fill this hidden field
         ]);
 
@@ -50,6 +51,8 @@ class PublicEnquiryController extends Controller
                 'message' => $data['message'] ?? null,
                 'preferred_contact_time' => $data['preferred_contact_time'] ?? null,
                 'source' => 'website',
+                'privacy_consent_at' => now(),
+                'privacy_notice_version' => config('privacy.notice_version'),
             ], null);
         });
 

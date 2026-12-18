@@ -22,6 +22,7 @@ class EnforceSubscription
         'api/auth/profile',
         'api/support/*',
         'api/subscription/*',
+        'api/settings/clinic/closure', // leaving must not need a renewal first
         'api/patient/auth/logout',
     ];
 

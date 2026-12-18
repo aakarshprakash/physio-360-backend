@@ -26,6 +26,8 @@ class Tenant extends Model
             'settings' => 'array',
             'gateway_credentials' => 'encrypted:array',
             'trial_ends_at' => 'date',
+            'closure_requested_at' => 'datetime',
+            'closed_at' => 'datetime',
         ];
     }
 

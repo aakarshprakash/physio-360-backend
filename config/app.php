@@ -57,6 +57,9 @@ return [
     // Public origin of the SPAs (clinic portal at /, console at /console, patient PWA at /my).
     'frontend_url' => env('FRONTEND_URL', env('APP_URL', 'http://localhost')),
 
+    // Shared with the frontend proxy (API_PROXY_SECRET there); see TrustOwnProxyOnly.
+    'proxy_secret' => env('PROXY_SECRET'),
+
     // HMAC key for blind indexes over encrypted columns. Must never change once data exists.
     'blind_index_key' => env('BLIND_INDEX_KEY'),
 

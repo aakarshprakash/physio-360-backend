@@ -117,7 +117,7 @@ it('is limited to roles with enquiry access and to the clinic', function () {
 it('accepts website enquiries publicly with spam protection', function () {
     $url = "/api/public/clinics/{$this->tenant->slug}/enquiries";
 
-    freshBrowser()->postJson($url, ['name' => 'Web Lead', 'phone' => '+91 99999 00000', 'interest' => 'Sciatica'])
+    freshBrowser()->postJson($url, ['name' => 'Web Lead', 'phone' => '+91 99999 00000', 'interest' => 'Sciatica', 'consent' => true])
         ->assertCreated()->assertJsonMissingPath('data');
     $this->postJson($url, ['name' => 'Bot', 'phone' => '+91 99999 00001', 'website' => 'http://spam'])->assertUnprocessable();
     $this->postJson('/api/public/clinics/nope/enquiries', ['name' => 'X', 'phone' => '+91 99999 00002'])->assertNotFound();

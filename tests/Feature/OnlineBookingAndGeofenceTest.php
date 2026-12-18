@@ -39,7 +39,7 @@ function bookingPayload(object $t, string $start, array $overrides = []): array
     return array_merge([
         'branch_id' => $t->branch->id, 'service_id' => $t->service->id, 'local_start' => $start,
         'name' => 'Lakshmi Menon', 'phone' => '+91 98470 22222', 'email' => 'lakshmi@example.test', 'age' => 42,
-        'gender' => 'female', 'message' => 'Lower back pain for 2 weeks', 'source' => 'whatsapp',
+        'gender' => 'female', 'message' => 'Lower back pain for 2 weeks', 'source' => 'whatsapp', 'consent' => true,
     ], $overrides);
 }
 

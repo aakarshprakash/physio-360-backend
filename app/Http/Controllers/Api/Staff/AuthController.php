@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Staff;
 
 use App\Audit\AuditLogger;
+use App\Auth\SignupVerification;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\BranchResource;
 use App\Http\Resources\TenantResource;
@@ -10,6 +11,7 @@ use App\Http\Resources\UserResource;
 use App\Models\Branch;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Mail\SmtpSettings;
 use App\Services\Subscriptions\SubscriptionService;
 use App\Services\TenantProvisioner;
 use App\Tenancy\TenantContext;
@@ -71,34 +73,54 @@ class AuthController extends Controller
     }
 
     /**
-     * Start a free trial: creates the clinic with its owner and signs them in.
-     * Call GET /sanctum/csrf-cookie first.
+     * Start a free trial, step one: emails a code to the owner. Send the same form again for a new code.
+     * The answer is the same for an address that already has an account. Call GET /sanctum/csrf-cookie first.
      *
      * @unauthenticated
      */
-    public function signup(Request $request, TenantProvisioner $provisioner): JsonResponse
+    public function signup(Request $request, SignupVerification $verification): JsonResponse
     {
         abort_unless(config('physio.signup.enabled'), 404);
+        abort_if(app()->isProduction() && ! SmtpSettings::platformCanSend(), 503, 'Sign-up is not available right now. Please try again later.');
 
         $data = $request->validate([
             'clinic_name' => ['required', 'string', 'min:3', 'max:120'],
             'city' => ['nullable', 'string', 'max:80'],
             'name' => ['required', 'string', 'min:2', 'max:120'],
-            'email' => ['required', 'email:rfc', 'max:190', 'unique:users,email'],
+            'email' => ['required', 'email:rfc', 'max:190'],
             'phone' => ['required', 'string', 'regex:/^[+0-9 ()-]{7,20}$/'],
             'password' => ['required', 'string', PasswordRule::defaults()],
+            'terms' => ['accepted'], // terms of service and privacy policy
             'website' => ['nullable', 'max:0'], // honeypot: real people never fill this hidden field
-        ], ['email.unique' => 'An account with this email already exists. Sign in instead.']);
+        ], ['terms.accepted' => 'Please accept the terms of service and privacy policy.']);
+
+        $email = strtolower($data['email']);
+        $verification->start($request->session(), ['email' => $email] + $data);
+
+        return response()->json(['data' => ['email' => $email, 'expires_in_minutes' => SignupVerification::MINUTES]], 202);
+    }
+
+    /**
+     * Start a free trial, step two: the emailed code creates the clinic with its owner and signs them in.
+     *
+     * @unauthenticated
+     */
+    public function verifySignup(Request $request, SignupVerification $verification, TenantProvisioner $provisioner): JsonResponse
+    {
+        $code = $request->validate(['code' => ['required', 'string', 'regex:/^[0-9]{6}$/']])['code'];
+        $data = $verification->confirm($request->session(), $code);
 
         $tenant = $provisioner->provision([
             'name' => $data['clinic_name'],
-            'email' => strtolower($data['email']),
+            'email' => $data['email'],
             'phone' => $data['phone'],
             'city' => $data['city'] ?? null,
             'plan' => 'trial',
+            'terms_accepted_at' => now(),
+            'terms_version' => config('privacy.notice_version'),
         ], [
             'name' => $data['name'],
-            'email' => strtolower($data['email']),
+            'email' => $data['email'],
             'password' => $data['password'],
         ]);
 
@@ -256,8 +278,9 @@ class AuthController extends Controller
             ),
             'permissions' => $user->getAllPermissions()->pluck('name')->values(),
             'must_change_password' => (bool) $user->must_change_password,
-            'subscription' => app(SubscriptionService::class)->status($tenant)->toArray()
-                + ['usage' => app(SubscriptionService::class)->usage($tenant)],
+            'subscription' => app(SubscriptionService::class)->status($tenant)->toArray(),
+            // What the plan includes, resolved on the server: web and mobile only show it, the API enforces it.
+            'entitlements' => app(SubscriptionService::class)->entitlements($tenant)->toArray(),
         ];
     }
 }

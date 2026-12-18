@@ -24,7 +24,7 @@ class AuditLogger
             'tenant_id' => $tenantId ?? $this->subjectTenantId($subject) ?? $this->tenants->id(),
             'actor_type' => $actorType,
             'actor_id' => $actor?->getKey(),
-            'actor_name' => $actor instanceof Patient ? $actor->full_name : $actor?->getAttribute('name'),
+            'actor_name' => $actor instanceof Patient ? 'Patient' : $actor?->getAttribute('name'), // never a patient's name: the log cannot be scrubbed
             'event' => $event,
             'auditable_type' => $subject ? class_basename($subject) : null,
             'auditable_id' => $subject?->getKey(),

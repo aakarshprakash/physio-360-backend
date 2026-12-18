@@ -23,6 +23,8 @@ class Appointment extends Model
 
     protected $auditExclude = ['reminder_sent_at'];
 
+    protected $auditRedact = ['notes', 'cancellation_reason', 'home_visit_address'];
+
     protected function casts(): array
     {
         return [

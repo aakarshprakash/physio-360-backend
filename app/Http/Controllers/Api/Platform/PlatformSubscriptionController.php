@@ -7,11 +7,13 @@ use App\Enums\BillingCycle;
 use App\Exceptions\DomainRuleViolation;
 use App\Http\Controllers\Controller;
 use App\Models\PlatformAdmin;
+use App\Models\SubscriptionAddon;
 use App\Models\SubscriptionOrder;
 use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\TenantSubscription;
+use App\Services\Subscriptions\Entitlements;
 use App\Services\Subscriptions\SubscriptionCheckout;
 use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantScope;
@@ -64,6 +66,33 @@ class PlatformSubscriptionController extends Controller
         return response()->json(['data' => $this->planPayload($plan, $clinics)]);
     }
 
+    public function addons(): JsonResponse
+    {
+        return response()->json(['data' => SubscriptionAddon::query()->orderBy('sort_order')->get()->map(fn (SubscriptionAddon $a) => $this->addonPayload($a))]);
+    }
+
+    /** Price, unit and availability of an add-on. A price change applies to new purchases and renewals, not terms already running. */
+    public function updateAddon(Request $request, SubscriptionAddon $addon): JsonResponse
+    {
+        $data = $request->validate([
+            'name' => ['sometimes', 'string', 'max:80'],
+            'description' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'unit_label' => ['sometimes', 'string', 'max:60'],
+            'unit_size' => ['sometimes', 'integer', 'between:1,100000000'],
+            'price_minor' => ['sometimes', 'integer', 'min:0', 'max:100000000000'],
+            'is_active' => ['sometimes', 'boolean'],
+        ]);
+
+        $addon->fill($data);
+        $changed = array_keys($addon->getDirty());
+        $old = array_intersect_key($addon->getRawOriginal(), array_flip($changed));
+        $new = array_intersect_key($addon->getAttributes(), array_flip($changed));
+        $addon->save();
+        $this->audit->record('subscription_addon_updated', $addon, $old, $new);
+
+        return response()->json(['data' => $this->addonPayload($addon)]);
+    }
+
     /** A clinic's standing, usage against its limits, term history and payments. */
     public function billing(Tenant $tenant): JsonResponse
     {
@@ -72,13 +101,14 @@ class PlatformSubscriptionController extends Controller
         $current = $terms->first();
 
         $renewal = null;
-        if ($current) {
+        // A free term never ends, so there is nothing to renew.
+        if ($current && $current->price_minor > 0) {
             $plan = SubscriptionPlan::query()->findOrFail($current->subscription_plan_id);
             $start = $this->subscriptions->renewalStart($tenant, $current);
             $renewal = [
                 'starts_on' => $start->toDateString(),
-                'ends_on' => $plan->billing_cycle->periodEnd($start)->toDateString(),
-                'price_minor' => $plan->priceFor($current->seats),
+                'ends_on' => $current->billing_cycle->periodEnd($start)->toDateString(),
+                'price_minor' => $plan->priceFor($current->seats, $current->billing_cycle) + (int) collect($current->addons ?? [])->sum('amount_minor'),
             ];
         }
 
@@ -103,6 +133,9 @@ class PlatformSubscriptionController extends Controller
             'starts_on' => ['nullable', 'date_format:Y-m-d', 'before_or_equal:'.$today],
             'ends_on' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:'.$today],
             'seats' => ['nullable', 'integer', 'between:1,5000'],
+            'billing_cycle' => ['nullable', Rule::enum(BillingCycle::class)],
+            'addons' => ['nullable', 'array'],
+            'addons.*' => ['integer', 'between:0,500'],
         ]);
 
         $term = $this->subscriptions->assign(
@@ -112,6 +145,8 @@ class PlatformSubscriptionController extends Controller
             isset($data['starts_on']) ? CarbonImmutable::parse($data['starts_on']) : null,
             isset($data['ends_on']) ? CarbonImmutable::parse($data['ends_on']) : null,
             $data['seats'] ?? null,
+            isset($data['billing_cycle']) ? BillingCycle::from($data['billing_cycle']) : null,
+            $data['addons'] ?? [],
         );
         $this->recordTerm('subscription_'.$term->action, $term);
 
@@ -173,10 +208,20 @@ class PlatformSubscriptionController extends Controller
             'name' => [$required, 'string', 'max:60', Rule::notIn(['Trial', 'trial', 'TRIAL']), Rule::unique('subscription_plans', 'name')->ignore($plan?->id)],
             'description' => ['nullable', 'string', 'max:255'],
             'price_minor' => [$required, 'integer', 'min:0', 'max:100000000000'],
+            'annual_price_minor' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:100000000000'],
             'pricing' => ['sometimes', Rule::in(['flat', 'per_user'])],
             'billing_cycle' => [$required, Rule::enum(BillingCycle::class)],
             'max_branches' => ['nullable', 'integer', 'between:1,500'],
             'max_staff' => ['nullable', 'integer', 'between:1,5000'],
+            'max_patients' => ['sometimes', 'nullable', 'integer', 'between:1,10000000'],
+            'max_appointments_per_month' => ['sometimes', 'nullable', 'integer', 'between:1,10000000'],
+            'storage_mb' => ['sometimes', 'nullable', 'integer', 'between:1,100000000'],
+            'api_requests_daily' => ['sometimes', 'nullable', 'integer', 'between:1,100000000'],
+            // Leave out for a plan that includes everything (how plans worked before entitlements).
+            'features' => ['sometimes', 'nullable', 'array:'.implode(',', array_keys(Entitlements::FEATURES))],
+            'features.*' => ['nullable'],
+            'sort_order' => ['sometimes', 'integer', 'between:0,1000'],
+            'is_recommended' => ['sometimes', 'boolean'],
             'is_active' => ['sometimes', 'boolean'],
         ]);
     }
@@ -221,13 +266,26 @@ class PlatformSubscriptionController extends Controller
             'description' => $p->description,
             'currency_code' => $p->currency_code,
             'price_minor' => $p->price_minor,
+            'annual_price_minor' => $p->annual_price_minor,
             'pricing' => $p->pricing,
             'billing_cycle' => $p->billing_cycle->value,
             'max_branches' => $p->max_branches,
             'max_staff' => $p->max_staff,
+            'max_patients' => $p->max_patients,
+            'max_appointments_per_month' => $p->max_appointments_per_month,
+            'storage_mb' => $p->storage_mb,
+            'api_requests_daily' => $p->api_requests_daily,
+            'features' => $p->features,
+            'sort_order' => $p->sort_order,
+            'is_recommended' => $p->is_recommended,
             'is_active' => $p->is_active,
             'clinics_count' => $clinics,
         ];
+    }
+
+    private function addonPayload(SubscriptionAddon $a): array
+    {
+        return $a->only(['id', 'code', 'name', 'description', 'kind', 'resource', 'feature', 'unit_size', 'unit_label', 'currency_code', 'price_minor', 'is_active']);
     }
 
     private function termPayload(TenantSubscription $t): array
@@ -241,6 +299,10 @@ class PlatformSubscriptionController extends Controller
             'billing_cycle' => $t->billing_cycle->value,
             'max_branches' => $t->max_branches,
             'max_staff' => $t->max_staff,
+            'max_patients' => $t->max_patients,
+            'storage_mb' => $t->storage_mb,
+            'addons' => $t->addons ?? [],
+            'recurring_minor' => $t->recurringMinor(),
             'seats' => $t->seats,
             'starts_on' => $t->starts_on->toDateString(),
             'ends_on' => $t->ends_on->toDateString(),

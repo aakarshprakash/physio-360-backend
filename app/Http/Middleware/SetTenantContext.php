@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Enums\TenantStatus;
 use App\Models\Patient;
 use App\Models\Tenant;
 use App\Models\User;
@@ -43,12 +44,20 @@ class SetTenantContext
 
         if (! $tenant || ! $tenant->isActive()) {
             $signOut();
-            abort(response()->json(['message' => 'This clinic account is suspended. Please contact support.', 'code' => 'tenant_suspended'], 403));
+            $closed = $tenant?->status === TenantStatus::Closed;
+            abort(response()->json($closed
+                ? ['message' => 'This clinic account has been closed.', 'code' => 'tenant_closed']
+                : ['message' => 'This clinic account is suspended. Please contact support.', 'code' => 'tenant_suspended'], 403));
         }
 
         if ($identity instanceof User && ! $identity->is_active) {
             $signOut();
             abort(response()->json(['message' => 'Your account has been deactivated.', 'code' => 'account_inactive'], 403));
+        }
+
+        // A password issued by someone else only opens the way to choosing a new one.
+        if ($identity instanceof User && $identity->must_change_password && ! $request->is('api/auth/*')) {
+            abort(response()->json(['message' => 'Choose your own password before continuing.', 'code' => 'password_change_required'], 403));
         }
 
         if ($identity instanceof Patient && ! $identity->portal_enabled) {

@@ -9,6 +9,7 @@ use App\Http\Resources\PatientResource;
 use App\Models\Appointment;
 use App\Models\Patient;
 use App\Notifications\PortalInviteNotification;
+use App\Services\Clinical\PatientErasure;
 use App\Services\PatientService;
 use App\Support\BlindIndex;
 use Illuminate\Http\JsonResponse;
@@ -97,9 +98,26 @@ class PatientController extends Controller
     public function update(PatientRequest $request, Patient $patient): PatientResource
     {
         Gate::authorize('update', $patient);
-        $patient->update($request->validated());
+        $patient->update(PatientService::withConsent($request->validated(), $patient));
 
         return new PatientResource($patient->load('primaryPractitioner'));
+    }
+
+    /**
+     * Erase a patient's personal data on request (irreversible). Owners and admins only.
+     * Typing the patient's MRN confirms it is the right person.
+     */
+    public function erase(Request $request, Patient $patient, PatientErasure $erasure): JsonResponse
+    {
+        Gate::authorize('erase', $patient);
+        $data = $request->validate([
+            'reason' => ['required', 'string', 'min:3', 'max:255'], // kept in the audit log: do not put personal details here
+            'confirm_mrn' => ['required', 'string', fn ($attribute, $value, $fail) => $value === $patient->mrn || $fail('Type the patient\'s MRN exactly to confirm.')],
+        ]);
+
+        $erased = $erasure->erase($patient, $data['reason']);
+
+        return response()->json(['data' => ['erased_at' => $erased->erased_at->utc()->toIso8601ZuluString()]]);
     }
 
     /** Archive (soft delete). History, invoices and notes are retained. */

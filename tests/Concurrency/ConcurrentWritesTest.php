@@ -2,6 +2,7 @@
 
 use App\Enums\Role;
 use App\Models\Appointment;
+use App\Models\OnlineBooking;
 use App\Models\Room;
 use App\Services\Billing\InvoiceService;
 use Illuminate\Foundation\Testing\DatabaseTruncation;
@@ -64,6 +65,23 @@ it('lets exactly one of eight simultaneous bookings take a practitioner slot', f
     expect($results->where('ok', true))->toHaveCount(1)
         ->and($results->where('error', 'conflict'))->toHaveCount(WORKERS - 1, 'unexpected errors: '.$results->pluck('error')->filter(fn ($e) => $e && $e !== 'conflict')->join('; '))
         ->and(inTenant($tenant, fn () => Appointment::query()->where('practitioner_id', $therapist->id)->count()))->toBe(1);
+})->group('concurrency');
+
+it('turns only one of eight online requests for the same slot into an appointment', function () {
+    ['tenant' => $tenant, 'branch' => $branch] = clinic();
+    $therapist = staff($tenant, Role::Therapist);
+    $service = service($tenant);
+
+    $jobs = collect(range(1, WORKERS))->map(fn (int $i) => ['tenant_id' => $tenant->id, 'booking_id' => inTenant($tenant, fn () => OnlineBooking::query()->create([
+        'reference' => "BK-RACE{$i}", 'branch_id' => $branch->id, 'service_id' => $service->id, 'practitioner_id' => $therapist->id,
+        'requested_start' => nextWorkday('10:00')->utc(), 'duration_minutes' => 30, 'name' => "Visitor {$i}", 'phone' => "+91 98470 1000{$i}", 'source' => 'link',
+    ])->id)])->all();
+
+    $results = collect(runConcurrently('confirm', $jobs));
+
+    expect($results->where('ok', true))->toHaveCount(1, 'unexpected errors: '.$results->pluck('error')->filter(fn ($e) => $e && $e !== 'conflict')->join('; '))
+        ->and(inTenant($tenant, fn () => Appointment::query()->where('practitioner_id', $therapist->id)->count()))->toBe(1)
+        ->and(inTenant($tenant, fn () => OnlineBooking::query()->where('status', 'pending')->count()))->toBe(WORKERS - 1);
 })->group('concurrency');
 
 it('serialises overlapping (not identical) requests for the same room', function () {

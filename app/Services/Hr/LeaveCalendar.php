@@ -50,11 +50,14 @@ class LeaveCalendar
                 $start = CarbonImmutable::parse($leave->start_date->toDateString())->max($from->startOfDay());
                 $end = CarbonImmutable::parse($leave->end_date->toDateString())->min($to->startOfDay());
                 for ($day = $start; $day->lessThanOrEqualTo($end); $day = $day->addDay()) {
+                    $share = $leave->half_day ? 0.5 : 1.0;
+                    $other = $out[$leave->user_id][$day->toDateString()] ?? null; // morning and afternoon can be two requests
                     $out[$leave->user_id][$day->toDateString()] = [
-                        'type' => $leave->type->code,
-                        'half_day' => $leave->half_day,
-                        'color' => $leave->type->color,
-                        'paid' => $leave->type->is_paid,
+                        'type' => $other['type'] ?? $leave->type->code,
+                        'half_day' => $other ? null : $leave->half_day,
+                        'color' => $other['color'] ?? $leave->type->color,
+                        'days' => min(1.0, ($other['days'] ?? 0.0) + $share),
+                        'unpaid_days' => min(1.0, ($other['unpaid_days'] ?? 0.0) + ($leave->type->is_paid ? 0.0 : $share)),
                     ];
                 }
             });

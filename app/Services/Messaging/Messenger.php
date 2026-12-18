@@ -52,6 +52,10 @@ class Messenger
         $channel = $data['channel'];
         $patient = $data['patient'] ?? null;
 
+        if ($patient?->messaging_opted_out_at) {
+            throw new DomainRuleViolation('This patient has opted out of messages from the clinic.', 'patient_opted_out');
+        }
+
         $recipient = $data['recipient'] ?? ($patient ? $this->recipientFor($patient, $channel) : null);
         if ($recipient && $channel !== MessageChannel::Email) {
             $recipient = PhoneNumber::e164($recipient, $tenant->country_code);

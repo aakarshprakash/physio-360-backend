@@ -127,7 +127,7 @@ class LeaveController extends Controller
             'user_id' => ['nullable', 'integer'],
             'year' => ['nullable', 'integer', 'between:2000,2100'],
         ]);
-        $userId = $data['user_id'] ?? $request->user()->id;
+        $userId = (int) ($data['user_id'] ?? $request->user()->id);
         abort_unless($userId === $request->user()->id || $request->user()->can('leave.approve'), 403);
 
         return response()->json(['data' => $this->leave->balances($userId, $data['year'] ?? CarbonImmutable::now($request->user()->tenant->timezone)->year)]);

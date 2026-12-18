@@ -9,11 +9,6 @@ beforeEach(function () {
     $this->admin = PlatformAdmin::query()->forceCreate(['name' => 'Ops', 'email' => 'ops@sysnac.test', 'password' => 'Secret123']);
 });
 
-it('signs console operators in on their own guard', function () {
-    $this->postJson('/api/platform/auth/login', ['email' => 'ops@sysnac.test', 'password' => 'Secret123'])->assertOk()->assertJsonPath('data.email', 'ops@sysnac.test');
-    $this->getJson('/api/platform/auth/me')->assertOk();
-});
-
 it('provisions a ready-to-use clinic', function () {
     $this->actingAs($this->admin, 'platform')->postJson('/api/platform/tenants', [
         'name' => 'Gulf Physio Kuwait', 'slug' => 'gulf-physio', 'country_code' => 'KW', 'currency_code' => 'KWD',

@@ -12,6 +12,8 @@ use App\Models\ConsentTemplate;
 use App\Models\Document;
 use App\Models\Patient;
 use App\Services\Clinical\ConsentService;
+use App\Services\Subscriptions\SubscriptionService;
+use App\Tenancy\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
@@ -54,6 +56,7 @@ class DocumentController extends Controller
         ]);
 
         $file = $data['file'];
+        app(SubscriptionService::class)->assertStorageRoom(app(TenantContext::class)->require(), (int) $file->getSize());
         $path = $file->storeAs(
             'tenants/'.$patient->tenant_id.'/patients/'.$patient->id,
             Str::uuid().'.'.$file->extension(),

@@ -48,7 +48,7 @@ it('manages the plans on sale', function () {
     ])->assertCreated()->assertJsonPath('data.code', 'multi-branch')->assertJsonPath('data.max_staff', null)->json('data.id');
 
     asOperator()->putJson("/api/platform/plans/{$id}", ['price_minor' => 599_900, 'is_active' => false])->assertOk()->assertJsonPath('data.price_minor', 599_900);
-    asOperator()->getJson('/api/platform/plans')->assertOk()->assertJsonPath('data.0.is_active', false);
+    asOperator()->getJson('/api/platform/plans')->assertOk()->assertJsonFragment(['id' => $id, 'is_active' => false]);
 
     asOperator()->postJson('/api/platform/plans', ['name' => 'Trial', 'price_minor' => 0, 'billing_cycle' => 'weekly', 'max_staff' => 0])
         ->assertUnprocessable()->assertJsonValidationErrors(['name', 'billing_cycle', 'max_staff']);
@@ -149,18 +149,23 @@ it('leaves clinics without a subscription alone', function () {
     actingAsStaff($owner)->postJson('/api/staff', staffForm($branch->id, 'still@example.test'))->assertCreated();
 });
 
-it('applies the same expiry rules to the free trial', function () {
+it('moves a clinic to the Free plan when its trial ends, keeping its records', function () {
     ['tenant' => $tenant, 'owner' => $owner] = clinic(['plan' => 'trial']);
 
     actingAsStaff($owner)->getJson('/api/auth/me')->assertJsonPath('data.subscription.is_trial', true)->assertJsonPath('data.subscription.state', 'active');
+    actingAsStaff($owner)->getJson('/api/packages')->assertOk();
 
     $this->travelTo(now()->addDays((int) config('physio.signup.trial_days') + 8));
-    actingAsStaff($owner)->getJson('/api/auth/me')->assertJsonPath('data.subscription.state', 'expired');
-    actingAsStaff($owner)->postJson('/api/patients', [])->assertForbidden()->assertJsonPath('code', 'subscription_expired');
+    actingAsStaff($owner)->getJson('/api/auth/me')->assertOk()
+        ->assertJsonPath('data.subscription.state', 'active')->assertJsonPath('data.subscription.is_trial', false)
+        ->assertJsonPath('data.subscription.is_free', true)->assertJsonPath('data.entitlements.features.packages', false);
+    // Growth features go, nothing is made read-only or deleted.
+    actingAsStaff($owner)->getJson('/api/packages')->assertForbidden()->assertJsonPath('code', 'feature_not_in_plan');
+    actingAsStaff($owner)->getJson('/api/patients')->assertOk();
 
     // The operator can extend the trial.
     asOperator()->putJson("/api/platform/tenants/{$tenant->id}", ['trial_ends_at' => now()->addDays(10)->toDateString()])->assertOk();
-    actingAsStaff($owner)->getJson('/api/auth/me')->assertJsonPath('data.subscription.state', 'active');
+    actingAsStaff($owner)->getJson('/api/auth/me')->assertJsonPath('data.subscription.is_trial', true)->assertJsonPath('data.subscription.state', 'active');
 });
 
 it('makes a lapsed clinic read-only but lets it reach SYSNAC and secure accounts', function () {
@@ -194,9 +199,9 @@ it('closes patient and public booking for a lapsed clinic without mentioning bil
 
     freshBrowser()->getJson("/api/public/clinics/{$tenant->slug}/booking")->assertOk()->assertJsonPath('data.settings.enabled', false);
     freshBrowser()->postJson("/api/public/clinics/{$tenant->slug}/booking", [
-        'branch_id' => 1, 'service_id' => 1, 'local_start' => '2026-03-12T10:00', 'name' => 'Visitor', 'phone' => '+91 98765 43210',
+        'branch_id' => 1, 'service_id' => 1, 'local_start' => '2026-03-12T10:00', 'name' => 'Visitor', 'phone' => '+91 98765 43210', 'consent' => true,
     ])->assertForbidden();
-    freshBrowser()->postJson("/api/public/clinics/{$tenant->slug}/enquiries", ['name' => 'Visitor', 'phone' => '+91 98765 43210'])->assertForbidden();
+    freshBrowser()->postJson("/api/public/clinics/{$tenant->slug}/enquiries", ['name' => 'Visitor', 'phone' => '+91 98765 43210', 'consent' => true])->assertForbidden();
 });
 
 it('stops branches and staff at the plan limit', function () {
@@ -206,7 +211,7 @@ it('stops branches and staff at the plan limit', function () {
     actingAsStaff($owner)->postJson('/api/staff', staffForm($branch->id, 'second@example.test'))->assertCreated();
     actingAsStaff($owner)->postJson('/api/staff', staffForm($branch->id, 'third@example.test'))
         ->assertUnprocessable()->assertJsonPath('code', 'plan_limit_reached')
-        ->assertJsonPath('message', 'Your Clinic plan allows 2 active staff members. Upgrade your plan under Settings → Subscription to add more.');
+        ->assertJsonPath('message', 'Your Clinic plan allows 2 active staff members. Add staff seats or upgrade your plan under Settings → Subscription.');
 
     actingAsStaff($owner)->postJson('/api/settings/branches', ['name' => 'Second', 'code' => 'SEC'])
         ->assertUnprocessable()->assertJsonPath('code', 'plan_limit_reached');

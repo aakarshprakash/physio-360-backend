@@ -19,6 +19,9 @@ use Illuminate\Support\Facades\DB;
  */
 class ReportService
 {
+    /** Invoice lines added up, each less its share of the invoice's credit notes. */
+    public const ITEMS_NET_OF_CREDITS = 'COALESCE(ROUND(SUM(invoice_items.total_minor * (invoices.total_minor - invoices.amount_credited_minor) / NULLIF(invoices.total_minor, 0))), 0)';
+
     public function __construct(private readonly DailySummaryService $summaries) {}
 
     /**
@@ -204,7 +207,7 @@ class ReportService
             ->whereIn('invoices.status', ['posted', 'credited'])
             ->whereBetween('invoices.issue_date', [$from->toDateString(), $to->toDateString()])
             ->groupBy('label')
-            ->selectRaw("COALESCE(services.name, package_plans.name, 'Other') AS label, SUM(invoice_items.total_minor) AS amount_minor, SUM(invoice_items.quantity) AS quantity")
+            ->selectRaw("COALESCE(services.name, package_plans.name, 'Other') AS label, ".self::ITEMS_NET_OF_CREDITS.' AS amount_minor, SUM(invoice_items.quantity) AS quantity')
             ->orderByDesc('amount_minor')
             ->get()
             ->map(fn ($r) => ['label' => $r->label, 'amount_minor' => (int) $r->amount_minor, 'quantity' => (int) $r->quantity])
@@ -240,7 +243,7 @@ class ReportService
             ->whereIn('invoices.status', ['posted', 'credited'])
             ->whereBetween('invoices.issue_date', [$from->toDateString(), $to->toDateString()])
             ->groupBy('appointments.practitioner_id')
-            ->selectRaw('appointments.practitioner_id, SUM(invoice_items.total_minor) AS amount_minor')
+            ->selectRaw('appointments.practitioner_id, '.self::ITEMS_NET_OF_CREDITS.' AS amount_minor')
             ->pluck('amount_minor', 'practitioner_id');
 
         $ratings = $db->table('feedback')
