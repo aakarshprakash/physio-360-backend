@@ -1,0 +1,139 @@
+name: Test and deploy
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Two quick pushes must not deploy over each other.
+concurrency: production
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: physio360_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_mysql, gd, zip, pcntl, posix
+          coverage: none
+
+      - run: cp .env.example .env  # same base settings as a developer machine
+
+      - run: composer install --prefer-dist --no-interaction --no-progress
+
+      - run: vendor/bin/pest
+        env:
+          DB_HOST: 127.0.0.1
+          DB_USERNAME: root
+          DB_PASSWORD: root
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          ssh "$SSH_USER@$SSH_HOST" 'bash -s' << 'EOF'
+
+          set -e
+
+          REPO="$HOME/repositories/physio-360-backend"
+          DEPLOY="$HOME/api.getphysio360.com"
+          PHP="/opt/cpanel/ea-php83/root/usr/bin/php"
+          export PATH="$PATH:/usr/local/cpanel/3rdparty/lib/path-bin"  # where this server keeps git
+
+          # rsync --delete empties whatever is not ours, so only touch a folder prepared for this app.
+          [ -f "$DEPLOY/.env" ] || { echo "Missing $DEPLOY/.env - create it before the first deploy"; exit 1; }
+          [ -x "$PHP" ] || { echo "PHP 8.3 not found at $PHP"; exit 1; }
+          [ -f "$HOME/composer.phar" ] || { echo "Missing $HOME/composer.phar - install Composer on the server first"; exit 1; }
+
+          echo "===== Pulling Latest Code ====="
+          cd "$REPO"
+          git pull --ff-only origin main
+
+          echo "===== Syncing Files ====="
+          # Excluded = lives only on the server: secrets, patient files, and what cPanel writes itself.
+          rsync -rlt --delete \
+            --exclude="/.git" \
+            --exclude="/.github" \
+            --exclude="/.env" \
+            --exclude="/vendor/" \
+            --exclude="/storage/" \
+            --exclude="/public/storage" \
+            --exclude="/public/.htaccess" \
+            --exclude=".well-known" \
+            --exclude="cgi-bin" \
+            --exclude=".user.ini" \
+            --exclude="php.ini" \
+            --exclude="error_log" \
+            "$REPO/" "$DEPLOY/"
+
+          cd "$DEPLOY"
+          chmod 600 .env  # holds passwords and keys
+          mkdir -p storage/app/private storage/app/public storage/logs \
+            storage/framework/cache/data storage/framework/cache/locks \
+            storage/framework/sessions storage/framework/views
+
+          # cPanel keeps its PHP version setting in this file, so add Laravel's rules once and never overwrite it.
+          # shortcut: later edits to public/.htaccess do not deploy, copy them by hand
+          grep -qs "Send Requests To Front Controller" public/.htaccess || cat "$REPO/public/.htaccess" >> public/.htaccess
+
+          echo "===== Installing Composer Dependencies ====="
+          # pcntl and posix are only for Horizon, which shared hosting does not run.
+          "$PHP" "$HOME/composer.phar" install \
+            --no-dev \
+            --prefer-dist \
+            --optimize-autoloader \
+            --no-interaction \
+            --ignore-platform-req=ext-pcntl \
+            --ignore-platform-req=ext-posix
+
+          echo "===== Running Laravel Commands ====="
+          "$PHP" artisan migrate --force
+          "$PHP" artisan db:seed --class=ReferenceDataSeeder --force
+          "$PHP" artisan optimize
+          "$PHP" artisan queue:restart
+
+          chmod -R 775 storage bootstrap/cache
+
+          echo "===== Deployment Completed Successfully ====="
+
+          EOF
+
+      - name: Check the site is up
+        run: curl -fsS --retry 3 --retry-delay 5 -o /dev/null https://api.getphysio360.com/up
