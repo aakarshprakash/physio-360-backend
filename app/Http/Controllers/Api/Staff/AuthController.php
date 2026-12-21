@@ -73,6 +73,16 @@ class AuthController extends Controller
     }
 
     /**
+     * Whether new clinics can start a free trial, so the app can hide the sign-up form.
+     *
+     * @unauthenticated
+     */
+    public function signupStatus(): JsonResponse
+    {
+        return response()->json(['data' => ['enabled' => SignupVerification::enabled()]]);
+    }
+
+    /**
      * Start a free trial, step one: emails a code to the owner. Send the same form again for a new code.
      * The answer is the same for an address that already has an account. Call GET /sanctum/csrf-cookie first.
      *
@@ -80,7 +90,7 @@ class AuthController extends Controller
      */
     public function signup(Request $request, SignupVerification $verification): JsonResponse
     {
-        abort_unless(config('physio.signup.enabled'), 404);
+        abort_unless(SignupVerification::enabled(), 404);
         abort_if(app()->isProduction() && ! SmtpSettings::platformCanSend(), 503, 'Sign-up is not available right now. Please try again later.');
 
         $data = $request->validate([
@@ -107,6 +117,7 @@ class AuthController extends Controller
      */
     public function verifySignup(Request $request, SignupVerification $verification, TenantProvisioner $provisioner): JsonResponse
     {
+        abort_unless(SignupVerification::enabled(), 404);
         $code = $request->validate(['code' => ['required', 'string', 'regex:/^[0-9]{6}$/']])['code'];
         $data = $verification->confirm($request->session(), $code);
 

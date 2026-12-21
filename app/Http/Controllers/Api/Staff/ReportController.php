@@ -98,6 +98,7 @@ class ReportController extends Controller
             'totals' => $totals,
             'series' => $series,
             'breakdown' => $this->reports->breakdown($tenant, $from, $to, $branchIds),
+            'by_branch' => $this->reports->byBranch($tenant, $from, $to, $branchIds),
             'aging' => $this->reports->aging($tenant, $branchIds),
         ]]);
     }

@@ -1,5 +1,8 @@
 <?php
 
+use App\Auth\SignupVerification;
+use App\Models\PlatformAdmin;
+use App\Models\PlatformSetting;
 use App\Models\Tenant;
 use App\Notifications\SignupNotification;
 use Illuminate\Notifications\AnonymousNotifiable;
@@ -98,4 +101,32 @@ it('says so when production has no mail server yet', function () {
 
     startSignup()->assertStatus(503);
     Notification::assertNothingSent();
+});
+
+it('creates no clinic while SYSNAC has sign-up switched off, even with a code already emailed', function () {
+    freshBrowser();
+    startSignup()->assertStatus(202);
+    $code = emailedCode();
+    PlatformSetting::put(SignupVerification::SETTING, ['enabled' => false]);
+
+    $this->getJson('/api/auth/signup')->assertOk()->assertExactJson(['data' => ['enabled' => false]]);
+    startSignup()->assertNotFound();
+    $this->postJson('/api/auth/signup/verify', ['code' => $code])->assertNotFound();
+    expect(Tenant::query()->count())->toBe(0);
+});
+
+it('lets only the SYSNAC console switch sign-up off and on', function () {
+    $admin = PlatformAdmin::query()->forceCreate(['name' => 'Ops', 'email' => 'ops@sysnac.test', 'password' => 'Secret123']);
+    $console = fn () => freshBrowser()->actingAs($admin, 'platform');
+
+    freshBrowser()->putJson('/api/platform/signup', ['enabled' => false])->assertUnauthorized();
+    freshBrowser()->getJson('/api/auth/signup')->assertExactJson(['data' => ['enabled' => true]]);
+    $console()->putJson('/api/platform/signup', [])->assertUnprocessable()->assertJsonValidationErrors('enabled');
+
+    $console()->putJson('/api/platform/signup', ['enabled' => false])->assertOk()->assertJsonPath('data.enabled', false);
+    freshBrowser()->getJson('/api/auth/signup')->assertJsonPath('data.enabled', false);
+
+    $console()->putJson('/api/platform/signup', ['enabled' => true])->assertOk()->assertJsonPath('data.enabled', true);
+    freshBrowser();
+    startSignup()->assertStatus(202);
 });

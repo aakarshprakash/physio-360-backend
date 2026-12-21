@@ -7,11 +7,13 @@ use App\Http\Controllers\Api\Platform\PlatformEmailController;
 use App\Http\Controllers\Api\Platform\PlatformOrderController;
 use App\Http\Controllers\Api\Platform\PlatformSubscriptionController;
 use App\Http\Controllers\Api\Platform\PlatformSupportController;
+use App\Http\Controllers\Api\PublicBillController;
 use App\Http\Controllers\Api\PublicBookingController;
 use App\Http\Controllers\Api\PublicEnquiryController;
 use App\Http\Controllers\Api\Staff\AppointmentController;
 use App\Http\Controllers\Api\Staff\AttendanceController;
 use App\Http\Controllers\Api\Staff\AuthController;
+use App\Http\Controllers\Api\Staff\BillShareController;
 use App\Http\Controllers\Api\Staff\ClinicalController;
 use App\Http\Controllers\Api\Staff\ClinicClosureController;
 use App\Http\Controllers\Api\Staff\ClinicEmailController;
@@ -34,6 +36,7 @@ use App\Http\Controllers\Api\Staff\PrescriptionController;
 use App\Http\Controllers\Api\Staff\ReceiptController;
 use App\Http\Controllers\Api\Staff\ReportController;
 use App\Http\Controllers\Api\Staff\SettingsController;
+use App\Http\Controllers\Api\Staff\SetupGuideController;
 use App\Http\Controllers\Api\Staff\StaffController;
 use App\Http\Controllers\Api\Staff\SubscriptionController;
 use App\Http\Controllers\Api\Staff\SupportController;
@@ -49,6 +52,7 @@ use Illuminate\Support\Facades\Route;
 Route::prefix('auth')->group(function () {
     Route::post('login', [AuthController::class, 'login'])->middleware('throttle:login');
     Route::post('token', [AuthController::class, 'token'])->middleware('throttle:login'); // mobile app
+    Route::get('signup', [AuthController::class, 'signupStatus'])->middleware('throttle:api');
     Route::post('signup', [AuthController::class, 'signup'])->middleware('throttle:signup');
     Route::post('signup/verify', [AuthController::class, 'verifySignup'])->middleware('throttle:10,1');
     Route::post('forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:login');
@@ -62,6 +66,8 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
     Route::put('auth/password', [AuthController::class, 'changePassword']);
 
     Route::get('dashboard', [ReportController::class, 'dashboard']);
+    Route::get('setup-guide', [SetupGuideController::class, 'show']);
+    Route::post('setup-guide', [SetupGuideController::class, 'update']);
 
     // Patients
     Route::apiResource('patients', PatientController::class);
@@ -192,6 +198,8 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
         Route::put('message-templates/{template}', [MessageController::class, 'updateTemplate']);
         Route::get('payment-reminders', [PaymentReminderController::class, 'index']);
         Route::post('payment-reminders', [PaymentReminderController::class, 'send'])->middleware('throttle:messaging');
+        Route::post('invoices/{invoice}/share', [BillShareController::class, 'invoice'])->middleware('throttle:messaging');
+        Route::post('payments/{payment}/share', [BillShareController::class, 'receipt'])->middleware('throttle:messaging');
     });
 
     // Staff self-service & HR
@@ -357,6 +365,7 @@ Route::prefix('platform')->group(function () {
         Route::post('orders/{order}/reject', [PlatformOrderController::class, 'reject'])->whereNumber('order');
         Route::get('payment-details', [PlatformOrderController::class, 'paymentDetails']);
         Route::put('payment-details', [PlatformOrderController::class, 'updatePaymentDetails']);
+        Route::put('signup', [PlatformController::class, 'updateSignup']);
         Route::get('email', [PlatformEmailController::class, 'show']);
         Route::put('email', [PlatformEmailController::class, 'update']);
         Route::delete('email', [PlatformEmailController::class, 'destroy']);
@@ -378,6 +387,12 @@ Route::prefix('public/clinics/{slug}')->group(function () {
     Route::get('booking/slots', [PublicBookingController::class, 'slots'])->middleware('throttle:public-booking-read');
     Route::post('booking', [PublicBookingController::class, 'store'])->middleware('throttle:public-booking');
     Route::get('logo', [PublicBookingController::class, 'logo'])->middleware('throttle:public-booking-read');
+
+    // Bill and receipt links sent to the patient (BillShareController); signed and expiring.
+    Route::middleware(['signed:relative', 'throttle:public-booking-read'])->group(function () {
+        Route::get('invoices/{id}/pdf', [PublicBillController::class, 'invoice'])->whereNumber('id')->name('public.invoices.pdf');
+        Route::get('receipts/{id}/pdf', [PublicBillController::class, 'receipt'])->whereNumber('id')->name('public.receipts.pdf');
+    });
 });
 
 Route::post('webhooks/razorpay/{slug}', [WebhookController::class, 'razorpay'])->middleware('throttle:webhooks');

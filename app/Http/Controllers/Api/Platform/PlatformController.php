@@ -4,12 +4,14 @@ namespace App\Http\Controllers\Api\Platform;
 
 use App\Audit\AuditLogger;
 use App\Auth\PlatformTwoFactor;
+use App\Auth\SignupVerification;
 use App\Enums\TenantStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\AuditLogResource;
 use App\Models\AuditLog;
 use App\Models\Currency;
 use App\Models\PlatformAdmin;
+use App\Models\PlatformSetting;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\User;
@@ -204,6 +206,18 @@ class PlatformController extends Controller
         $tenant->update($data);
 
         return response()->json(['data' => $this->tenantPayload($tenant)]);
+    }
+
+    /** Opens or closes "Start your free trial" for new clinics. Read it at GET /api/auth/signup. */
+    public function updateSignup(Request $request): JsonResponse
+    {
+        $data = ['enabled' => (bool) $request->validate(['enabled' => ['required', 'boolean']])['enabled']];
+        $before = ['enabled' => SignupVerification::enabled()];
+
+        PlatformSetting::put(SignupVerification::SETTING, $data);
+        $this->audit->record('signup_setting_updated', Auth::guard('platform')->user(), $before, $data);
+
+        return response()->json(['data' => $data]);
     }
 
     public function currencies(): JsonResponse

@@ -3,6 +3,7 @@
 namespace App\Auth;
 
 use App\Exceptions\DomainRuleViolation;
+use App\Models\PlatformSetting;
 use App\Models\User;
 use App\Notifications\SignupNotification;
 use Illuminate\Contracts\Session\Session;
@@ -24,11 +25,19 @@ class SignupVerification
 {
     public const MINUTES = 15;
 
+    public const SETTING = 'signup';
+
     private const SESSION_KEY = 'signup';
 
     private const MAX_WRONG_CODES = 5;
 
     private const EMAILS_PER_HOUR = 5;
+
+    /** The SYSNAC console's switch; SELF_SIGNUP_ENABLED applies until someone uses it. */
+    public static function enabled(): bool
+    {
+        return PlatformSetting::get(self::SETTING)['enabled'] ?? (bool) config('physio.signup.enabled');
+    }
 
     /** @param array{email: string, password: string} $form Validated sign-up form */
     public function start(Session $session, array $form): void
