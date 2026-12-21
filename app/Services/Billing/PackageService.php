@@ -119,6 +119,9 @@ class PackageService
     {
         return DB::transaction(function () use ($package, $sessions, $note, $actorId) {
             $locked = PatientPackage::query()->whereKey($package->id)->lockForUpdate()->firstOrFail();
+            if (in_array($locked->status, [PackageStatus::Cancelled, PackageStatus::Expired], true)) {
+                throw new DomainRuleViolation("This package is {$locked->status->value} and can no longer be adjusted.", 'package_closed');
+            }
             $newBalance = $locked->balance() + $sessions;
 
             if ($newBalance < 0 || $newBalance > $locked->sessions_total) {

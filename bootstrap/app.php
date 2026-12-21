@@ -3,8 +3,11 @@
 use App\Exceptions\DomainRuleViolation;
 use App\Exceptions\ImmutableRecord;
 use App\Http\Middleware\EnforceAbsoluteSessionTimeout;
+use App\Http\Middleware\EnforceSubscription;
+use App\Http\Middleware\RequireFeature;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\SetTenantContext;
+use App\Http\Middleware\TrustOwnProxyOnly;
 use App\Services\Scheduling\SlotConflict;
 use App\Tenancy\MissingTenantContext;
 use Illuminate\Database\QueryException;
@@ -28,9 +31,10 @@ return Application::configure(basePath: dirname(__DIR__))
         // cannot rely on our cookies). They are rate-limited, honeypotted and session-less.
         $middleware->validateCsrfTokens(except: ['api/public/*']);
         $middleware->trustProxies(at: '*');
+        $middleware->prepend(TrustOwnProxyOnly::class);
         $middleware->append(SecurityHeaders::class);
         $middleware->api(append: [EnforceAbsoluteSessionTimeout::class]);
-        $middleware->alias(['tenant' => SetTenantContext::class]);
+        $middleware->alias(['tenant' => SetTenantContext::class, 'subscription' => EnforceSubscription::class, 'feature' => RequireFeature::class]);
 
         // Tenant context must exist before route-model binding resolves scoped models.
         $middleware->prependToPriorityList(SubstituteBindings::class, SetTenantContext::class);

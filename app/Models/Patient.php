@@ -24,12 +24,15 @@ class Patient extends Authenticatable
     /** Mirrors column defaults so fresh models are complete under strict mode. */
     protected $attributes = ['status' => 'active', 'preferred_language' => 'en', 'portal_enabled' => false];
 
-    protected $guarded = ['id', 'tenant_id', 'mrn', 'phone_index', 'email_index', 'photo_path', 'portal_password',
+    protected $guarded = ['id', 'tenant_id', 'mrn', 'phone_index', 'email_index', 'photo_path', 'portal_password', 'erased_at',
         'portal_invite_token_hash', 'remember_token'];
 
     protected $hidden = ['portal_password', 'remember_token', 'portal_invite_token_hash', 'phone_index', 'email_index'];
 
     protected $auditExclude = ['portal_last_login_at'];
+
+    /** Identifying columns that are stored in clear text: kept out of the append-only audit log, which cannot be scrubbed later. */
+    protected $auditRedact = ['first_name', 'last_name', 'date_of_birth', 'city', 'occupation', 'referred_by', 'emergency_contact_name', 'photo_path'];
 
     protected function casts(): array
     {
@@ -47,6 +50,9 @@ class Patient extends Authenticatable
             'portal_password' => 'hashed',
             'portal_invite_expires_at' => 'datetime',
             'portal_last_login_at' => 'datetime',
+            'privacy_consent_at' => 'datetime',
+            'messaging_opted_out_at' => 'datetime',
+            'erased_at' => 'datetime',
         ];
     }
 

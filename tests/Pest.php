@@ -12,7 +12,9 @@ use App\Services\TenantProvisioner;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
+use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
 pest()->extend(TestCase::class)->in('Unit', 'Arch');
@@ -48,6 +50,21 @@ function clinic(array $overrides = []): array
         'owner' => User::query()->firstOrFail(),
         'branch' => Branch::query()->firstOrFail(),
     ]);
+}
+
+/** Sign a clinic up in a new browser: the form, then the code from the email. */
+function signUpClinic(array $data = []): TestResponse
+{
+    $started = freshBrowser()->postJson('/api/auth/signup', array_merge([
+        'clinic_name' => 'Healwell Physio', 'city' => 'Kochi', 'name' => 'Dr. Anu', 'email' => 'anu@healwell.test',
+        'phone' => '+91 98470 12345', 'password' => 'Str0ng-Passw0rd!', 'terms' => true,
+    ], $data));
+    if ($started->status() !== 202) {
+        return $started;
+    }
+    $subject = Mail::mailer('array')->getSymfonyTransport()->messages()->last()->getOriginalMessage()->getSubject();
+
+    return test()->postJson('/api/auth/signup/verify', ['code' => substr($subject, 0, 6)]);
 }
 
 /** Run a callback inside a tenant context (like a request or job would). */

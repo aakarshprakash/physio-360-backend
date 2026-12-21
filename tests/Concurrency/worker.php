@@ -9,10 +9,12 @@
  */
 
 use App\Models\Invoice;
+use App\Models\OnlineBooking;
 use App\Models\Tenant;
 use App\Services\Billing\InvoiceService;
 use App\Services\Scheduling\BookingRequest;
 use App\Services\Scheduling\BookingService;
+use App\Services\Scheduling\OnlineBookingService;
 use App\Services\Scheduling\SlotConflict;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
@@ -45,6 +47,7 @@ try {
             timezone: $args['timezone'],
             roomId: $args['room_id'] ?? null,
         ))->id,
+        'confirm' => app(OnlineBookingService::class)->confirm(OnlineBooking::query()->findOrFail($args['booking_id']), null)->appointment_id,
         'post' => app(InvoiceService::class)->post(Invoice::query()->findOrFail($args['invoice_id']), $args['actor_id'])->number,
     });
 

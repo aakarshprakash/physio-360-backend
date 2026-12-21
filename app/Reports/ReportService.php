@@ -19,6 +19,9 @@ use Illuminate\Support\Facades\DB;
  */
 class ReportService
 {
+    /** Invoice lines added up, each less its share of the invoice's credit notes. */
+    public const ITEMS_NET_OF_CREDITS = 'COALESCE(ROUND(SUM(invoice_items.total_minor * (invoices.total_minor - invoices.amount_credited_minor) / NULLIF(invoices.total_minor, 0))), 0)';
+
     public function __construct(private readonly DailySummaryService $summaries) {}
 
     /**
@@ -121,7 +124,26 @@ class ReportService
             'active_patients' => ['value' => $active, 'change_pct' => $this->change($active, $activePrev)],
             'revenue_month_minor' => ['value' => $revenue, 'change_pct' => $this->change($revenue, $revenuePrev)],
             'pending_payments' => ['count' => (int) $pending->count, 'amount_minor' => (int) $pending->amount],
+            'today' => $this->todayFigures($tenant, $branches, $today) + ['revenue_minor' => $collected($today, $today->addDay())],
             'patient_progress' => $this->progressByWeek($tenant, $branches, $monthStart, $now),
+        ];
+    }
+
+    /** The day at a glance: sessions done and still to come, and new registrations. */
+    private function todayFigures(Tenant $tenant, array $branches, CarbonImmutable $today): array
+    {
+        $counts = $this->db()->table('appointments')
+            ->where('tenant_id', $tenant->id)->whereIn('branch_id', $branches)
+            ->where('starts_at', '>=', $today->utc())->where('starts_at', '<', $today->addDay()->utc())
+            ->selectRaw("SUM(status = 'completed') AS done, SUM(status IN ('scheduled','confirmed','checked_in','in_progress')) AS pending, SUM(status = 'no_show') AS no_show")
+            ->first();
+
+        return [
+            'sessions_done' => (int) ($counts->done ?? 0),
+            'pending' => (int) ($counts->pending ?? 0),
+            'no_show' => (int) ($counts->no_show ?? 0),
+            'new_patients' => $this->db()->table('patients')->where('tenant_id', $tenant->id)->whereIn('primary_branch_id', $branches)
+                ->whereNull('deleted_at')->where('created_at', '>=', $today->utc())->where('created_at', '<', $today->addDay()->utc())->count(),
         ];
     }
 
@@ -185,7 +207,7 @@ class ReportService
             ->whereIn('invoices.status', ['posted', 'credited'])
             ->whereBetween('invoices.issue_date', [$from->toDateString(), $to->toDateString()])
             ->groupBy('label')
-            ->selectRaw("COALESCE(services.name, package_plans.name, 'Other') AS label, SUM(invoice_items.total_minor) AS amount_minor, SUM(invoice_items.quantity) AS quantity")
+            ->selectRaw("COALESCE(services.name, package_plans.name, 'Other') AS label, ".self::ITEMS_NET_OF_CREDITS.' AS amount_minor, SUM(invoice_items.quantity) AS quantity')
             ->orderByDesc('amount_minor')
             ->get()
             ->map(fn ($r) => ['label' => $r->label, 'amount_minor' => (int) $r->amount_minor, 'quantity' => (int) $r->quantity])
@@ -221,8 +243,26 @@ class ReportService
             ->whereIn('invoices.status', ['posted', 'credited'])
             ->whereBetween('invoices.issue_date', [$from->toDateString(), $to->toDateString()])
             ->groupBy('appointments.practitioner_id')
-            ->selectRaw('appointments.practitioner_id, SUM(invoice_items.total_minor) AS amount_minor')
+            ->selectRaw('appointments.practitioner_id, '.self::ITEMS_NET_OF_CREDITS.' AS amount_minor')
             ->pluck('amount_minor', 'practitioner_id');
+
+        // Returning = seen at least twice by the same therapist within the period.
+        $retention = $db->query()->fromSub(
+            $db->table('appointments')
+                ->where('tenant_id', $tenant->id)
+                ->whereIn('branch_id', $branches)
+                ->where('status', 'completed')
+                ->where('starts_at', '>=', $fromUtc)
+                ->where('starts_at', '<', $toUtc)
+                ->groupBy('practitioner_id', 'patient_id')
+                ->selectRaw('practitioner_id, patient_id, COUNT(*) AS visits'),
+            'v'
+        )->groupBy('practitioner_id')
+            ->selectRaw('practitioner_id, COUNT(*) AS patients, SUM(visits >= 2) AS returning_patients')
+            ->get()
+            ->keyBy('practitioner_id');
+
+        $packagesSold = $this->packageSalesByPractitioner($tenant, $from, $to, $branches);
 
         $ratings = $db->table('feedback')
             ->where('tenant_id', $tenant->id)
@@ -247,8 +287,104 @@ class ReportService
                 'revenue_minor' => (int) ($revenueByPractitioner[$r->id] ?? 0),
                 'avg_rating' => isset($ratings[$r->id]) ? round((float) $ratings[$r->id]->avg_rating, 2) : null,
                 'feedback_count' => (int) ($ratings[$r->id]->responses ?? 0),
+                'patients' => (int) ($retention[$r->id]->patients ?? 0),
+                'returning_patients' => (int) ($retention[$r->id]->returning_patients ?? 0),
+                'packages_sold' => (int) ($packagesSold[$r->id] ?? 0),
             ])->all(),
+            'by_treatment' => $this->treatmentsGiven($tenant, $fromUtc, $toUtc, $branches, $branchIds === null),
         ];
+    }
+
+    /**
+     * Totals per branch, side by side, when the viewer covers more than one branch.
+     *
+     * @param  list<int>|null  $branchIds
+     */
+    public function byBranch(Tenant $tenant, CarbonImmutable $from, CarbonImmutable $to, ?array $branchIds): array
+    {
+        $branches = $this->branches($branchIds);
+        if ($branches->count() < 2) {
+            return [];
+        }
+
+        $outstanding = $this->db()->table('invoices')
+            ->where('tenant_id', $tenant->id)
+            ->whereIn('branch_id', $branches->pluck('id')->all())
+            ->where('status', 'posted')
+            ->whereRaw('total_minor - amount_credited_minor - amount_paid_minor > 0')
+            ->groupBy('branch_id')
+            ->selectRaw('branch_id, SUM(total_minor - amount_credited_minor - amount_paid_minor) AS due')
+            ->pluck('due', 'branch_id');
+
+        return $branches->map(function (Branch $branch) use ($tenant, $from, $to, $outstanding) {
+            $series = collect($this->dailySeries($tenant, $from, $to, [$branch->id]));
+
+            return ['id' => $branch->id, 'name' => $branch->name]
+                + collect(self::METRICS)->mapWithKeys(fn (string $m) => [$m => (int) $series->sum($m)])->all()
+                + ['outstanding_minor' => (int) ($outstanding[$branch->id] ?? 0)];
+        })->sortByDesc('invoiced_minor')->values()->all();
+    }
+
+    /**
+     * Packages sold, credited to the therapist the patient was seeing: their latest visit up to the
+     * purchase day, else their first visit after it. Packages carry no seller of their own.
+     *
+     * @param  list<int>  $branches
+     * @return Collection<int, int> practitioner id => packages
+     */
+    private function packageSalesByPractitioner(Tenant $tenant, CarbonImmutable $from, CarbonImmutable $to, array $branches): Collection
+    {
+        $visit = fn (string $when, string $order) => "(SELECT a.practitioner_id FROM appointments a
+            WHERE a.tenant_id = patient_packages.tenant_id AND a.patient_id = patient_packages.patient_id
+              AND a.status NOT IN ('cancelled', 'no_show') AND a.starts_at {$when} DATE_ADD(patient_packages.purchased_on, INTERVAL 1 DAY)
+            ORDER BY a.starts_at {$order} LIMIT 1)";
+
+        $before = $visit('<', 'DESC');
+        $after = $visit('>=', 'ASC');
+        $db = $this->db();
+
+        return $db->query()->fromSub(
+            $db->table('patient_packages')
+                ->join('invoices', function ($join) {
+                    $join->on('invoices.id', '=', 'patient_packages.invoice_id')->on('invoices.tenant_id', '=', 'patient_packages.tenant_id');
+                })
+                ->where('patient_packages.tenant_id', $tenant->id)
+                ->whereIn('invoices.branch_id', $branches)
+                ->whereIn('invoices.status', ['posted', 'credited'])
+                ->whereBetween('patient_packages.purchased_on', [$from->toDateString(), $to->toDateString()])
+                ->selectRaw("COALESCE({$before}, {$after}) AS practitioner_id"),
+            'sales'
+        )->whereNotNull('practitioner_id')
+            ->groupBy('practitioner_id')
+            ->selectRaw('practitioner_id, COUNT(*) AS sold')
+            ->pluck('sold', 'practitioner_id');
+    }
+
+    /**
+     * How often each treatment (modality) was ticked on session notes in the period.
+     *
+     * @param  list<int>  $branches
+     * @return list<array{label: string, sessions: int}>
+     */
+    private function treatmentsGiven(Tenant $tenant, CarbonImmutable $fromUtc, CarbonImmutable $toUtc, array $branches, bool $allBranches): array
+    {
+        return $this->db()->table('clinical_notes')
+            ->leftJoin('appointments', 'appointments.id', '=', 'clinical_notes.appointment_id')
+            ->where('clinical_notes.tenant_id', $tenant->id)
+            ->whereNotNull('clinical_notes.treatments')
+            ->where('clinical_notes.created_at', '>=', $fromUtc)
+            ->where('clinical_notes.created_at', '<', $toUtc)
+            // Notes not tied to a visit have no branch: they count only in the all-branches view.
+            ->where(fn ($q) => $q->whereIn('appointments.branch_id', $branches)
+                ->when($allBranches, fn ($q) => $q->orWhereNull('clinical_notes.appointment_id')))
+            ->pluck('clinical_notes.treatments')
+            ->flatMap(fn ($json) => (array) json_decode((string) $json, true))
+            ->filter(fn ($name) => is_string($name) && $name !== '')
+            ->countBy()
+            ->sortDesc()
+            ->map(fn (int $sessions, string $label) => ['label' => $label, 'sessions' => $sessions])
+            ->values()
+            ->all();
     }
 
     /** Outstanding balances by age since issue date. */

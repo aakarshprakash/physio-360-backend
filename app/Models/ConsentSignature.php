@@ -21,6 +21,8 @@ class ConsentSignature extends Model
 
     protected $auditExclude = ['body_snapshot', 'signature_path', 'user_agent'];
 
+    protected $auditRedact = ['signer_name', 'ip_address'];
+
     protected function casts(): array
     {
         return ['signed_at' => 'datetime', 'template_version' => 'integer'];

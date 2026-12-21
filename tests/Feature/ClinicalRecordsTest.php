@@ -129,7 +129,7 @@ it('writes an append-only audit trail without leaking PHI', function () {
     $new = json_decode($log->new_values, true);
 
     expect($new['medical_history'])->toBe('[redacted]')
-        ->and($new['city'])->toBe('Kochi')
+        ->and($new['city'])->toBe('[redacted]') // identifying, and the log can never be scrubbed
         ->and($log->actor_id)->toBe($this->owner->id)
         ->and(fn () => DB::table('audit_logs')->where('id', $log->id)->update(['event' => 'x']))->toThrow(QueryException::class)
         ->and(fn () => DB::table('audit_logs')->where('id', $log->id)->delete())->toThrow(QueryException::class);

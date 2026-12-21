@@ -80,6 +80,31 @@ it('exports CSV safely', function () {
     $this->assertDatabaseHas('audit_logs', ['tenant_id' => $this->tenant->id, 'event' => 'exported']);
 });
 
+it('exports reports as Excel and PDF', function () {
+    paidVisitToday();
+    patient($this->tenant, ['first_name' => '=SUM(A1)']);
+
+    $xlsx = actingAsStaff($this->owner)->get('/api/reports/export?format=xlsx')->assertOk()
+        ->assertHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')->streamedContent();
+    expect(substr($xlsx, 0, 2))->toBe('PK'); // a zip, as xlsx files are
+
+    $pdf = actingAsStaff($this->owner)->get('/api/reports/export?format=pdf')->assertOk()->assertHeader('Content-Type', 'application/pdf')->getContent();
+    expect(substr($pdf, 0, 5))->toBe('%PDF-');
+
+    $patients = actingAsStaff($this->owner)->get('/api/exports/patients?format=xlsx')->assertOk()->streamedContent();
+    $zip = tempnam(sys_get_temp_dir(), 'x');
+    file_put_contents($zip, $patients);
+    $archive = new ZipArchive;
+    $archive->open($zip);
+    $sheet = $archive->getFromName('xl/worksheets/sheet1.xml');
+    expect($sheet)->toContain('<t>=SUM(A1)</t>')->not->toContain('<f>');
+    $archive->close();
+    unlink($zip);
+
+    actingAsStaff($this->owner)->get('/api/exports/invoices?format=pdf')->assertOk()->assertHeader('Content-Type', 'application/pdf');
+    actingAsStaff($this->owner)->getJson('/api/exports/invoices?format=docx')->assertUnprocessable();
+});
+
 it('manages services with integer prices and validates colours', function () {
     $id = actingAsStaff($this->owner)->postJson('/api/settings/services', [
         'name' => 'Cupping', 'duration_minutes' => 30, 'price_minor' => 70000, 'tax_rate_bp' => 1800, 'color' => '#AABBCC',

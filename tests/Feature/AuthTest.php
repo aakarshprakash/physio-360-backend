@@ -3,7 +3,9 @@
 use App\Enums\Role;
 use App\Models\PlatformAdmin;
 use Illuminate\Auth\Notifications\ResetPassword;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
 
 beforeEach(function () {
     ['tenant' => $this->tenant, 'owner' => $this->owner] = clinic();
@@ -21,6 +23,30 @@ it('signs staff in with a session and returns their permissions', function () {
         ->and(session('authenticated_at'))->toBeInt();
 
     $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.user.id', $this->owner->id);
+});
+
+it('starts a session for any frontend domain served through the same-origin proxy', function () {
+    // Cloudflare Pages forwards the browser's host; the domain is not in SANCTUM_STATEFUL_DOMAINS.
+    $this->withHeaders([
+        'Referer' => 'https://some-new-domain.example/login',
+        'X-Forwarded-Host' => 'some-new-domain.example',
+        'X-Forwarded-Proto' => 'https',
+    ])->postJson('/api/auth/login', ['email' => $this->owner->email, 'password' => 'Secret123'])
+        ->assertOk()
+        ->assertJsonPath('data.user.email', $this->owner->email);
+
+    expect(Auth::guard('web')->check())->toBeTrue();
+});
+
+it('treats only the current host and listed domains as first-party', function () {
+    $from = fn (string $referer) => EnsureFrontendRequestsAreStateful::fromFrontend(
+        Request::create('http://localhost/api/auth/login', 'POST', server: ['HTTP_REFERER' => $referer])
+    );
+
+    expect($from('http://localhost/login'))->toBeTrue()
+        ->and($from('http://localhost:5173/'))->toBeTrue()
+        ->and($from('https://evil.example/login'))->toBeFalse()
+        ->and($from('https://localhost.evil.example/'))->toBeFalse();
 });
 
 it('rejects bad credentials without revealing which part was wrong', function () {

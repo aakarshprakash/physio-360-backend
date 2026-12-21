@@ -45,7 +45,8 @@ class DailySummaryService
         $invoiced = (int) $scoped('invoices')
             ->whereIn('status', ['posted', 'credited'])
             ->where('issue_date', $localDate->toDateString())
-            ->sum('total_minor');
+            ->selectRaw('COALESCE(SUM(total_minor - amount_credited_minor), 0) AS net')
+            ->value('net');
 
         $newPatients = $db->table('patients')
             ->where('tenant_id', $tenant->id)

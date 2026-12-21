@@ -187,6 +187,9 @@ class InvoiceService
             }
 
             $locked = $this->lock($invoice);
+            if ($existing = $this->alreadyRecorded($locked, 'payment', $amountMinor, $method, $meta['idempotency_key'] ?? null)) {
+                return $existing;
+            }
 
             if ($locked->status !== InvoiceStatus::Posted) {
                 throw new DomainRuleViolation('Payments can only be recorded against posted invoices.', 'invalid_state');
@@ -211,6 +214,7 @@ class InvoiceService
                 'reference' => $meta['reference'] ?? null,
                 'gateway' => $meta['gateway'] ?? null,
                 'gateway_payment_id' => $meta['gateway_payment_id'] ?? null,
+                'idempotency_key' => $meta['idempotency_key'] ?? null,
                 'received_at' => $meta['received_at'] ?? now(),
                 'received_by' => $meta['received_by'] ?? null,
                 'notes' => $meta['notes'] ?? null,
@@ -222,10 +226,13 @@ class InvoiceService
         });
     }
 
-    public function refund(Invoice $invoice, int $amountMinor, PaymentMethod $method, string $reason, int $actorId): Payment
+    public function refund(Invoice $invoice, int $amountMinor, PaymentMethod $method, string $reason, int $actorId, ?string $idempotencyKey = null): Payment
     {
-        return DB::transaction(function () use ($invoice, $amountMinor, $method, $reason, $actorId) {
+        return DB::transaction(function () use ($invoice, $amountMinor, $method, $reason, $actorId, $idempotencyKey) {
             $locked = $this->lock($invoice);
+            if ($existing = $this->alreadyRecorded($locked, 'refund', $amountMinor, $method, $idempotencyKey)) {
+                return $existing;
+            }
 
             if ($amountMinor <= 0 || $amountMinor > $locked->amount_paid_minor) {
                 throw new DomainRuleViolation('Refund must be positive and no more than the amount paid.', 'invalid_amount', ['max_minor' => $locked->amount_paid_minor]);
@@ -238,6 +245,7 @@ class InvoiceService
                 'type' => 'refund',
                 'amount_minor' => $amountMinor,
                 'method' => $method,
+                'idempotency_key' => $idempotencyKey,
                 'received_at' => now(),
                 'received_by' => $actorId,
                 'notes' => $reason,
@@ -310,6 +318,17 @@ class InvoiceService
             'tax_minor' => $tax,
             'total_minor' => $total,
         ])->save();
+    }
+
+    /** What this same payment form recorded before, if it was sent twice. Call with the invoice locked. */
+    private function alreadyRecorded(Invoice $invoice, string $type, int $amountMinor, PaymentMethod $method, ?string $key): ?Payment
+    {
+        $existing = $key ? Payment::query()->where('idempotency_key', $key)->first() : null;
+        if ($existing && ($existing->invoice_id !== $invoice->id || $existing->type !== $type || $existing->amount_minor !== $amountMinor || $existing->method !== $method)) {
+            throw new DomainRuleViolation('This form was already saved with other details. Refresh the page to see what was recorded.', 'payment_already_recorded');
+        }
+
+        return $existing;
     }
 
     private function lock(Invoice $invoice): Invoice

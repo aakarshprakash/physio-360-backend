@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Branch;
 use App\Models\Tenant;
 use App\Services\EnquiryService;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +24,7 @@ class PublicEnquiryController extends Controller
     {
         $tenant = Tenant::query()->where('slug', $slug)->first();
         abort_unless($tenant?->isActive(), 404);
+        abort_if(app(SubscriptionService::class)->status($tenant)->isReadOnly(), 403, 'This form is unavailable at the moment. Please call the clinic.');
 
         $data = $request->validate([
             'name' => ['required', 'string', 'max:128'],
@@ -32,6 +34,7 @@ class PublicEnquiryController extends Controller
             'message' => ['nullable', 'string', 'max:1000'],
             'preferred_contact_time' => ['nullable', 'string', 'max:64'],
             'branch_code' => ['nullable', 'string', 'max:12'],
+            'consent' => ['accepted'], // agreement to the clinic's privacy notice
             'website' => ['nullable', 'max:0'], // honeypot: real users never fill this hidden field
         ]);
 
@@ -48,6 +51,8 @@ class PublicEnquiryController extends Controller
                 'message' => $data['message'] ?? null,
                 'preferred_contact_time' => $data['preferred_contact_time'] ?? null,
                 'source' => 'website',
+                'privacy_consent_at' => now(),
+                'privacy_notice_version' => config('privacy.notice_version'),
             ], null);
         });
 

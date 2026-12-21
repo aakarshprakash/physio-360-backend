@@ -11,6 +11,8 @@ use App\Models\Patient;
 use App\Models\Room;
 use App\Models\User;
 use App\Services\Billing\PackageService;
+use App\Services\Subscriptions\SubscriptionService;
+use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Support\Facades\DB;
@@ -40,6 +42,7 @@ class BookingService
     {
         $appointment = $this->withResourceLocks($request, function () use ($request, $createdBy) {
             $this->assertBookable($request);
+            app(SubscriptionService::class)->assertAppointmentRoom(app(TenantContext::class)->require(), $request->localStart);
 
             return Appointment::query()->create($this->attributes($request) + [
                 'status' => AppointmentStatus::Scheduled,
@@ -61,6 +64,9 @@ class BookingService
 
         return $this->withResourceLocks($request, function () use ($appointment, $request) {
             $this->assertBookable($request);
+            if ($request->localStart->format('Y-m') !== $appointment->local_starts_at->format('Y-m')) {
+                app(SubscriptionService::class)->assertAppointmentRoom(app(TenantContext::class)->require(), $request->localStart, $appointment->id);
+            }
             $appointment->fill($this->attributes($request) + ['reminder_sent_at' => null])->save();
 
             return $appointment;
@@ -147,6 +153,7 @@ class BookingService
                     continue;
                 }
 
+                app(SubscriptionService::class)->assertAppointmentRoom(app(TenantContext::class)->require(), $localStart);
                 $created[] = Appointment::query()->create($this->attributes($request) + [
                     'status' => AppointmentStatus::Scheduled,
                     'booked_via' => $template->bookedVia,
@@ -283,8 +290,11 @@ class BookingService
         ];
     }
 
-    /** READ COMMITTED + deadlock retry. Isolation can only be set outside an open transaction. */
-    private function transaction(Closure $callback): mixed
+    /**
+     * READ COMMITTED + deadlock retry. Isolation can only be set outside an open transaction, so a caller
+     * that books as part of something larger must open that transaction here, not with DB::transaction().
+     */
+    public function transaction(Closure $callback): mixed
     {
         if (DB::transactionLevel() === 0 && DB::getDriverName() === 'mysql') {
             DB::statement('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');

@@ -13,7 +13,9 @@ use App\Http\Resources\UserResource;
 use App\Models\AuditLog;
 use App\Models\User;
 use App\Models\WorkingHour;
+use App\Services\Hr\PayrollService;
 use App\Services\Hr\StaffInsights;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -71,7 +73,7 @@ class StaffController extends Controller
     }
 
     /** Employee profile with this month's performance, attendance and leave. */
-    public function show(Request $request, User $user, StaffInsights $insights): JsonResponse
+    public function show(Request $request, User $user, StaffInsights $insights, PayrollService $payroll): JsonResponse
     {
         $viewer = $request->user();
         abort_unless($viewer->can('staff.manage') || $viewer->id === $user->id, 403);
@@ -85,6 +87,7 @@ class StaffController extends Controller
         return response()->json(['data' => [
             'profile' => new StaffProfileResource($user),
             'stats' => $insights->profileStats($user, $month),
+            'payroll_due' => app(SubscriptionService::class)->entitlements($this->tenants->require())->allows('hr_payroll') ? $payroll->monthsDue($user) : [],
             'permissions' => $user->getAllPermissions()->pluck('name')->sort()->values(),
             'devices' => $user->tokens()->orderByDesc('last_used_at')->get(['id', 'name', 'last_used_at', 'created_at'])
                 ->map(fn ($t) => ['id' => $t->id, 'name' => $t->name, 'last_used_at' => $t->last_used_at?->utc()->toIso8601ZuluString(), 'created_at' => $t->created_at?->utc()->toIso8601ZuluString()]),
@@ -136,6 +139,10 @@ class StaffController extends Controller
         $password = $mode === 'password' ? $credentials['password'] : self::temporaryPassword();
 
         $user = DB::transaction(function () use ($data, $password, $mode) {
+            if ($data['is_active'] ?? true) {
+                app(SubscriptionService::class)->assertRoomFor($this->tenants->require(), 'staff');
+            }
+
             $user = new User(collect($data)->except(['role', 'branch_ids', 'email'])->all());
             $user->email = strtolower($data['email']);
             $user->password = $password;
@@ -164,10 +171,10 @@ class StaffController extends Controller
         Gate::authorize('staff.manage');
         $data = $this->validated($request, $user);
 
-        if (isset($data['role'])) {
-            $this->guardOwnerRole($request->user(), $data['role'], $user);
-        }
-        if (($data['is_active'] ?? true) === false) {
+        // Any change to an owner, not only their role: deactivating them would lock them out of their own clinic.
+        $this->guardOwnerRole($request->user(), $data['role'] ?? null, $user);
+        $deactivating = isset($data['is_active']) && ! filter_var($data['is_active'], FILTER_VALIDATE_BOOLEAN);
+        if ($deactivating) {
             if ($user->id === $request->user()->id) {
                 throw new DomainRuleViolation('You cannot deactivate your own account.', 'self_deactivation');
             }
@@ -175,6 +182,10 @@ class StaffController extends Controller
         }
 
         DB::transaction(function () use ($user, $data) {
+            if (! $user->is_active && filter_var($data['is_active'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                app(SubscriptionService::class)->assertRoomFor($this->tenants->require(), 'staff');
+            }
+
             $user->update(collect($data)->except(['role', 'branch_ids'])->all());
 
             if (isset($data['branch_ids'])) {
@@ -185,7 +196,7 @@ class StaffController extends Controller
             }
         });
 
-        if (($data['is_active'] ?? true) === false) {
+        if ($deactivating) {
             $this->signOutEverywhere($user);
         }
 
@@ -338,15 +349,15 @@ class StaffController extends Controller
         ]);
     }
 
-    private function guardOwnerRole(User $actor, string $role, ?User $target = null): void
+    private function guardOwnerRole(User $actor, ?string $role, ?User $target = null): void
     {
         $touchesOwner = $role === Role::Owner->value || $target?->hasRole(Role::Owner->value);
 
         if ($touchesOwner && ! $actor->hasRole(Role::Owner->value)) {
-            throw new DomainRuleViolation('Only a clinic owner can grant or change the owner role.', 'owner_only');
+            throw new DomainRuleViolation('Only a clinic owner can grant the owner role or change an owner\'s account.', 'owner_only');
         }
 
-        if ($target && $target->hasRole(Role::Owner->value) && $role !== Role::Owner->value) {
+        if ($role !== null && $target && $target->hasRole(Role::Owner->value) && $role !== Role::Owner->value) {
             $this->ensureAnotherOwner($target);
         }
     }

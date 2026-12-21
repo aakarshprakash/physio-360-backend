@@ -23,7 +23,7 @@ class PdfRenderer
 {
     public const LOCALES = ['en', 'ar', 'ml'];
 
-    public function render(string $view, array $data, string $locale = 'en'): string
+    public function render(string $view, array $data, string $locale = 'en', string $format = 'A4'): string
     {
         $tempDir = storage_path('app/mpdf');
         if (! is_dir($tempDir)) {
@@ -35,7 +35,7 @@ class PdfRenderer
 
         $mpdf = new Mpdf([
             'mode' => 'utf-8',
-            'format' => 'A4',
+            'format' => $format,
             'tempDir' => $tempDir,
             'fontDir' => [...(new ConfigVariables)->getDefaults()['fontDir'], resource_path('fonts')],
             'fontdata' => (new FontVariables)->getDefaults()['fontdata'] + [

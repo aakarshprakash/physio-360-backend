@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Staff;
 use App\Http\Controllers\Controller;
 use App\Models\OnlineBooking;
 use App\Models\Patient;
+use App\Policies\BranchAccess;
 use App\Services\Scheduling\OnlineBookingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -26,9 +27,16 @@ class OnlineBookingController extends Controller
         $data = $request->validate([
             'status' => ['nullable', Rule::in([...OnlineBooking::STATUSES, 'all'])],
             'page' => ['nullable', 'integer', 'min:1'],
+            'count_only' => ['sometimes', 'boolean'], // the menu badge polls this every minute
         ]);
         $status = $data['status'] ?? 'pending';
         $user = $request->user();
+        $counts = OnlineBooking::query()->visibleTo($user)->selectRaw('status, count(*) as n')->groupBy('status')->pluck('n', 'status');
+        $counts = collect(OnlineBooking::STATUSES)->mapWithKeys(fn ($s) => [$s => (int) ($counts[$s] ?? 0)]);
+
+        if ($request->boolean('count_only')) {
+            return response()->json(['data' => [], 'meta' => ['current_page' => 1, 'last_page' => 1, 'total' => 0, 'counts' => $counts]]);
+        }
 
         $page = OnlineBooking::query()
             ->visibleTo($user)
@@ -37,23 +45,22 @@ class OnlineBookingController extends Controller
             ->when($status === 'pending', fn ($q) => $q->orderBy('requested_start'), fn ($q) => $q->latest('id'))
             ->paginate(25);
 
-        $counts = OnlineBooking::query()->visibleTo($user)->selectRaw('status, count(*) as n')->groupBy('status')->pluck('n', 'status');
-
         return response()->json([
             'data' => collect($page->items())->map(fn (OnlineBooking $b) => $this->present($b)),
             'meta' => [
                 'current_page' => $page->currentPage(),
                 'last_page' => $page->lastPage(),
                 'total' => $page->total(),
-                'counts' => collect(OnlineBooking::STATUSES)->mapWithKeys(fn ($s) => [$s => (int) ($counts[$s] ?? 0)]),
+                'counts' => $counts,
             ],
         ]);
     }
 
     /** Existing patients this request could belong to (same phone number). */
-    public function matches(OnlineBooking $booking): JsonResponse
+    public function matches(Request $request, OnlineBooking $booking): JsonResponse
     {
         Gate::authorize('appointments.manage');
+        abort_unless($request->user()->canAccessBranch($booking->branch_id), 404);
 
         return response()->json(['data' => $this->online->matchingPatients($booking)->map(fn (Patient $p) => [
             'id' => $p->id, 'full_name' => $p->full_name, 'mrn' => $p->mrn, 'phone' => $p->phone,
@@ -70,6 +77,11 @@ class OnlineBookingController extends Controller
             'local_start' => ['nullable', 'date_format:Y-m-d\TH:i'],
             'new_patient' => ['sometimes', 'boolean'],
         ]);
+        if ($data['patient_id'] ?? null) {
+            // Confirming opens the patient's record to this branch: allow only a patient already in reach, or one with the visitor's phone number.
+            $patient = Patient::query()->findOrFail($data['patient_id']);
+            abort_unless(BranchAccess::patient($request->user(), $patient) || $this->online->matchingPatients($booking)->contains($patient), 403);
+        }
 
         $booking = $this->online->confirm($booking, $request->user(), $data);
 

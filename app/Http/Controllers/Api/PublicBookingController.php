@@ -8,6 +8,7 @@ use App\Models\Branch;
 use App\Models\Service;
 use App\Models\Tenant;
 use App\Services\Scheduling\OnlineBookingService;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -39,6 +40,9 @@ class PublicBookingController extends Controller
 
         return $this->context->run($tenant, function () use ($tenant) {
             $settings = $this->online->settings();
+            if (app(SubscriptionService::class)->status($tenant)->isReadOnly()) {
+                $settings['enabled'] = false;
+            }
             $tenant->loadMissing('currency');
 
             return response()->json(['data' => [
@@ -120,8 +124,10 @@ class PublicBookingController extends Controller
             'age' => ['nullable', 'integer', 'between:1,120'],
             'message' => ['nullable', 'string', 'max:1000'],
             'source' => ['nullable', 'string', 'max:24', 'regex:/^[a-z0-9_\-]+$/'],
+            'consent' => ['accepted'], // agreement to the clinic's privacy notice
             'website' => ['nullable', 'max:0'], // honeypot
         ]);
+        abort_if(app(SubscriptionService::class)->status($tenant)->isReadOnly(), 403, 'Online booking is unavailable at the moment. Please call the clinic.');
 
         return $this->context->run($tenant, function () use ($data) {
             $booking = $this->online->submit($data);

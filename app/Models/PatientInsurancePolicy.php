@@ -11,6 +11,8 @@ class PatientInsurancePolicy extends Model
 {
     use Auditable, BelongsToTenant;
 
+    protected $auditRedact = ['member_id'];
+
     /** Mirrors column defaults so fresh models are complete under strict mode. */
     protected $attributes = ['coverage_percent' => 100, 'is_primary' => true];
 

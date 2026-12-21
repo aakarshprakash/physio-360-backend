@@ -16,6 +16,8 @@ class Enquiry extends Model
 {
     use Auditable, BelongsToTenant;
 
+    protected $auditRedact = ['name', 'interest', 'lost_reason'];
+
     public const SOURCES = ['walk_in', 'phone', 'website', 'whatsapp', 'referral', 'social', 'other'];
 
     /** Mirrors column defaults so fresh models are complete under strict mode. */

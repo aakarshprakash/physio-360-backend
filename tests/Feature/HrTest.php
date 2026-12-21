@@ -89,7 +89,8 @@ it('counts leave in working days, skipping weekly offs and holidays', function (
     leaveFor($this, $this->desk, 'CL', $monday->toDateString(), $monday->addDays(30)->toDateString())->assertUnprocessable()->assertJsonPath('code', 'insufficient_balance');
     leaveFor($this, $this->desk, 'CL', $monday->toDateString(), null, ['half_day' => 'am'])->assertCreated()->assertJsonPath('data.days', 0.5);
 
-    $balance = collect(actingAsStaff($this->therapist)->getJson('/api/leave-balances')->assertOk()->json('data'))->firstWhere('code', 'CL');
+    // The leave's own year: two Mondays ahead is next year in late December.
+    $balance = collect(actingAsStaff($this->therapist)->getJson('/api/leave-balances?year='.$monday->year)->assertOk()->json('data'))->firstWhere('code', 'CL');
     expect($balance)->toMatchArray(['quota' => 12, 'pending' => 6, 'used' => 0, 'remaining' => 6]);
 });
 

@@ -2,6 +2,7 @@
 
 namespace App\Notifications;
 
+use App\Tenancy\TenantAwareJob;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
@@ -9,9 +10,12 @@ use Illuminate\Notifications\Notification;
 
 class PortalInviteNotification extends Notification implements ShouldQueue
 {
-    use Queueable;
+    use Queueable, TenantAwareJob; // sent later by a worker, but still through this clinic's mail server
 
-    public function __construct(public string $clinicName, public string $url) {}
+    public function __construct(public string $clinicName, public string $url)
+    {
+        $this->captureTenant();
+    }
 
     public function via(object $notifiable): array
     {

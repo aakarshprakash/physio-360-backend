@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Staff;
 
 use App\Audit\AuditLogger;
+use App\Auth\SignupVerification;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\BranchResource;
 use App\Http\Resources\TenantResource;
@@ -10,17 +11,20 @@ use App\Http\Resources\UserResource;
 use App\Models\Branch;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Mail\SmtpSettings;
+use App\Services\Subscriptions\SubscriptionService;
+use App\Services\TenantProvisioner;
 use App\Tenancy\TenantContext;
+use App\Tenancy\TenantScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use App\Tenancy\TenantScope;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Str;
-use Laravel\Sanctum\PersonalAccessToken;
 use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password as PasswordRule;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
 
 /**
  * @tags Staff · Auth
@@ -65,6 +69,83 @@ class AuthController extends Controller
             $this->audit->record('login', $user);
 
             return response()->json(['data' => $this->mePayload($user)]);
+        });
+    }
+
+    /**
+     * Whether new clinics can start a free trial, so the app can hide the sign-up form.
+     *
+     * @unauthenticated
+     */
+    public function signupStatus(): JsonResponse
+    {
+        return response()->json(['data' => ['enabled' => SignupVerification::enabled()]]);
+    }
+
+    /**
+     * Start a free trial, step one: emails a code to the owner. Send the same form again for a new code.
+     * The answer is the same for an address that already has an account. Call GET /sanctum/csrf-cookie first.
+     *
+     * @unauthenticated
+     */
+    public function signup(Request $request, SignupVerification $verification): JsonResponse
+    {
+        abort_unless(SignupVerification::enabled(), 404);
+        abort_if(app()->isProduction() && ! SmtpSettings::platformCanSend(), 503, 'Sign-up is not available right now. Please try again later.');
+
+        $data = $request->validate([
+            'clinic_name' => ['required', 'string', 'min:3', 'max:120'],
+            'city' => ['nullable', 'string', 'max:80'],
+            'name' => ['required', 'string', 'min:2', 'max:120'],
+            'email' => ['required', 'email:rfc', 'max:190'],
+            'phone' => ['required', 'string', 'regex:/^[+0-9 ()-]{7,20}$/'],
+            'password' => ['required', 'string', PasswordRule::defaults()],
+            'terms' => ['accepted'], // terms of service and privacy policy
+            'website' => ['nullable', 'max:0'], // honeypot: real people never fill this hidden field
+        ], ['terms.accepted' => 'Please accept the terms of service and privacy policy.']);
+
+        $email = strtolower($data['email']);
+        $verification->start($request->session(), ['email' => $email] + $data);
+
+        return response()->json(['data' => ['email' => $email, 'expires_in_minutes' => SignupVerification::MINUTES]], 202);
+    }
+
+    /**
+     * Start a free trial, step two: the emailed code creates the clinic with its owner and signs them in.
+     *
+     * @unauthenticated
+     */
+    public function verifySignup(Request $request, SignupVerification $verification, TenantProvisioner $provisioner): JsonResponse
+    {
+        abort_unless(SignupVerification::enabled(), 404);
+        $code = $request->validate(['code' => ['required', 'string', 'regex:/^[0-9]{6}$/']])['code'];
+        $data = $verification->confirm($request->session(), $code);
+
+        $tenant = $provisioner->provision([
+            'name' => $data['clinic_name'],
+            'email' => $data['email'],
+            'phone' => $data['phone'],
+            'city' => $data['city'] ?? null,
+            'plan' => 'trial',
+            'terms_accepted_at' => now(),
+            'terms_version' => config('privacy.notice_version'),
+        ], [
+            'name' => $data['name'],
+            'email' => $data['email'],
+            'password' => $data['password'],
+        ]);
+
+        /** @var User $user */
+        $user = $this->tenants->run($tenant, fn () => User::query()->firstOrFail());
+        Auth::guard('web')->login($user);
+        $request->session()->regenerate();
+        $request->session()->put('authenticated_at', time());
+        $user->forceFill(['last_login_at' => now()])->saveQuietly();
+
+        return $this->tenants->run($tenant, function () use ($user) {
+            $this->audit->record('clinic_signed_up', $user);
+
+            return response()->json(['data' => $this->mePayload($user)], 201);
         });
     }
 
@@ -208,6 +289,9 @@ class AuthController extends Controller
             ),
             'permissions' => $user->getAllPermissions()->pluck('name')->values(),
             'must_change_password' => (bool) $user->must_change_password,
+            'subscription' => app(SubscriptionService::class)->status($tenant)->toArray(),
+            // What the plan includes, resolved on the server: web and mobile only show it, the API enforces it.
+            'entitlements' => app(SubscriptionService::class)->entitlements($tenant)->toArray(),
         ];
     }
 }

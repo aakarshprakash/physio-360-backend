@@ -138,6 +138,8 @@ class OnlineBookingService
             'age' => $data['age'] ?? null,
             'message' => $data['message'] ?? null,
             'source' => $data['source'] ?? 'link',
+            'privacy_consent_at' => ! empty($data['consent']) ? now() : null,
+            'privacy_notice_version' => ! empty($data['consent']) ? config('privacy.notice_version') : null,
         ]));
 
         if ($settings['mode'] === 'instant') {
@@ -146,6 +148,8 @@ class OnlineBookingService
             } catch (SlotConflict) {
                 $request->forceFill(['status' => 'cancelled', 'decision_note' => 'Slot taken while booking'])->save();
                 throw new DomainRuleViolation('That time was just taken. Please choose another slot.', 'slot_unavailable');
+            } catch (DomainRuleViolation) {
+                return $request; // the clinic's own limit or rule, not the visitor's problem: it waits in the inbox
             }
         }
 
@@ -160,7 +164,7 @@ class OnlineBookingService
      */
     public function confirm(OnlineBooking $request, ?User $actor, array $overrides = []): OnlineBooking
     {
-        return DB::transaction(function () use ($request, $actor, $overrides) {
+        return $this->booking->transaction(function () use ($request, $actor, $overrides) {
             $locked = OnlineBooking::query()->whereKey($request->id)->lockForUpdate()->firstOrFail();
             if ($locked->status !== 'pending') {
                 throw new DomainRuleViolation('This request has already been '.$locked->status.'.', 'request_closed');
@@ -248,6 +252,8 @@ class OnlineBookingService
             'gender' => $request->gender,
             'primary_branch_id' => $request->branch_id,
             'primary_practitioner_id' => $request->practitioner_id,
+            'privacy_consent_at' => $request->privacy_consent_at,
+            'privacy_notice_version' => $request->privacy_notice_version,
             'referred_by' => 'Online booking ('.$request->source.')',
             'notes' => $request->age ? 'Age '.$request->age.' at online booking' : null,
         ]);

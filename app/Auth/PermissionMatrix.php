@@ -16,6 +16,7 @@ final class PermissionMatrix
         'patients.view' => 'View patient demographics',
         'patients.manage' => 'Create and edit patients',
         'patients.delete' => 'Archive patients',
+        'patients.erase' => 'Permanently erase a patient\'s personal data on request',
         'appointments.view' => 'View the schedule',
         'appointments.manage' => 'Book, reschedule and cancel appointments',
         'clinical.view' => 'Read assessments, notes and treatment plans',

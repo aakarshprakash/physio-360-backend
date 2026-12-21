@@ -18,6 +18,8 @@ class OnlineBooking extends Model
 {
     use Auditable, BelongsToTenant;
 
+    protected $auditRedact = ['name', 'gender', 'age', 'message', 'decision_note'];
+
     protected $table = 'booking_requests';
 
     public const STATUSES = ['pending', 'confirmed', 'declined', 'cancelled'];

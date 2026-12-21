@@ -14,9 +14,11 @@ use App\Models\Appointment;
 use App\Models\Branch;
 use App\Models\Invoice;
 use App\Models\InvoiceItem;
+use App\Models\Patient;
 use App\Models\Room;
 use App\Models\Service;
 use App\Models\User;
+use App\Policies\BranchAccess;
 use App\Services\Billing\InvoiceService;
 use App\Services\Scheduling\AvailabilityService;
 use App\Services\Scheduling\BookingRequest;
@@ -85,6 +87,8 @@ class AppointmentController extends Controller
         Gate::authorize('create', Appointment::class);
         $data = $request->validated();
         abort_unless($request->user()->canAccessBranch((int) $data['branch_id']), 403);
+        // An appointment opens the patient's record, so only someone who can already see the patient may book one.
+        abort_unless(BranchAccess::patient($request->user(), Patient::query()->findOrFail($data['patient_id'])), 403);
 
         $bookingRequest = $this->toBookingRequest($data);
 

@@ -3,14 +3,19 @@
 namespace App\Http\Controllers\Api\Platform;
 
 use App\Audit\AuditLogger;
+use App\Auth\PlatformTwoFactor;
+use App\Auth\SignupVerification;
 use App\Enums\TenantStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\AuditLogResource;
 use App\Models\AuditLog;
 use App\Models\Currency;
 use App\Models\PlatformAdmin;
+use App\Models\PlatformSetting;
+use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Services\TenantProvisioner;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -29,21 +34,41 @@ use Illuminate\Validation\ValidationException;
  */
 class PlatformController extends Controller
 {
-    public function __construct(private readonly AuditLogger $audit) {}
+    public function __construct(private readonly AuditLogger $audit, private readonly SubscriptionService $subscriptions) {}
 
-    /** @unauthenticated */
-    public function login(Request $request): JsonResponse
+    /**
+     * First step: email and password. Signs nobody in; the answer says whether to ask for a code
+     * ("required") or to show the authenticator app setup first ("setup", with the secret and its QR code).
+     *
+     * @unauthenticated
+     */
+    public function login(Request $request, PlatformTwoFactor $twoFactor): JsonResponse
     {
         $credentials = $request->validate(['email' => ['required', 'email'], 'password' => ['required', 'string']]);
 
-        if (! Auth::guard('platform')->attempt(['email' => strtolower($credentials['email']), 'password' => $credentials['password']])) {
+        $guard = Auth::guard('platform');
+        if (! $guard->validate(['email' => strtolower($credentials['email']), 'password' => $credentials['password']])) {
             throw ValidationException::withMessages(['email' => __('auth.failed')]);
         }
+        /** @var PlatformAdmin $admin */
+        $admin = $guard->getLastAttempted();
 
+        return response()->json(['data' => $twoFactor->begin($request->session(), $admin)]);
+    }
+
+    /**
+     * Second step: the code from the authenticator app signs the operator in.
+     *
+     * @unauthenticated
+     */
+    public function twoFactor(Request $request, PlatformTwoFactor $twoFactor): JsonResponse
+    {
+        $data = $request->validate(['code' => ['required', 'string', 'regex:/^[0-9]{6}$/']]);
+        $admin = $twoFactor->verify($request->session(), $data['code']);
+
+        Auth::guard('platform')->login($admin);
         $request->session()->regenerate();
         $request->session()->put('authenticated_at', time());
-        /** @var PlatformAdmin $admin */
-        $admin = Auth::guard('platform')->user();
         $admin->forceFill(['last_login_at' => now()])->save();
         $this->audit->record('platform_login', $admin);
 
@@ -78,7 +103,8 @@ class PlatformController extends Controller
             'staff_total' => DB::table('users')->where('is_active', true)->count(),
             'patients_total' => DB::table('patients')->whereNull('deleted_at')->count(),
             'appointments_30d' => DB::table('appointments')->where('starts_at', '>=', $since)->count(),
-            'by_plan' => Tenant::query()->groupBy('plan')->selectRaw('plan, COUNT(*) AS count')->pluck('count', 'plan'),
+            'by_plan' => $this->clinicsByPlan(),
+            'pending_orders' => DB::table('subscription_orders')->where('status', 'pending')->count(),
             'by_country' => Tenant::query()->groupBy('country_code')->selectRaw('country_code, COUNT(*) AS count')->pluck('count', 'country_code'),
         ]]);
     }
@@ -102,8 +128,12 @@ class PlatformController extends Controller
             ->latest('id')
             ->paginate(25);
 
+        $terms = $this->subscriptions->currentFor(collect($page->items())->pluck('id')->all());
+
         return response()->json([
-            'data' => collect($page->items())->map(fn (Tenant $t) => $this->tenantPayload($t)),
+            'data' => collect($page->items())->map(fn (Tenant $t) => $this->tenantPayload($t) + [
+                'subscription' => $this->subscriptions->status($t, $terms->get($t->id))->toArray(),
+            ]),
             'meta' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'total' => $page->total(), 'per_page' => $page->perPage()],
         ]);
     }
@@ -136,7 +166,8 @@ class PlatformController extends Controller
             'country_code' => ['required', Rule::in(['IN', 'AE', 'SA', 'KW', 'BH', 'OM', 'QA'])],
             'currency_code' => ['required', Rule::exists('currencies', 'code')],
             'timezone' => ['required', 'timezone:all'],
-            'plan' => ['required', 'in:trial,standard,premium'],
+            // "trial" or the code of a plan on sale ("standard"/"premium" without such a plan mean unmanaged).
+            'plan' => ['required', Rule::in(['trial', 'standard', 'premium', ...SubscriptionPlan::query()->where('is_active', true)->pluck('code')])],
             'email' => ['nullable', 'email'],
             'phone' => ['nullable', 'string', 'max:32'],
             'branch_name' => ['required', 'string', 'max:120'],
@@ -152,6 +183,12 @@ class PlatformController extends Controller
             ['name' => $data['owner_name'], 'email' => $data['owner_email'], 'password' => $data['owner_password']],
         );
 
+        if ($plan = SubscriptionPlan::query()->where('code', $data['plan'])->where('is_active', true)->first()) {
+            /** @var PlatformAdmin $admin */
+            $admin = Auth::guard('platform')->user();
+            $this->subscriptions->assign($tenant, $plan, $admin);
+        }
+
         $this->audit->record('tenant_provisioned', $tenant, [], ['name' => $tenant->name, 'slug' => $tenant->slug], $tenant->id);
 
         return response()->json(['data' => $this->tenantPayload($tenant->refresh())], 201);
@@ -161,14 +198,26 @@ class PlatformController extends Controller
     {
         $data = $request->validate([
             'name' => ['sometimes', 'string', 'max:120'],
-            'status' => ['sometimes', Rule::enum(TenantStatus::class)],
-            'plan' => ['sometimes', 'in:trial,standard,premium'],
+            'status' => ['sometimes', Rule::enum(TenantStatus::class)->except([TenantStatus::Closed])],
             'trial_ends_at' => ['nullable', 'date'],
         ]);
+        abort_if($tenant->status === TenantStatus::Closed, 422, 'This clinic closed its account and its data was erased. It cannot be reopened.');
 
         $tenant->update($data);
 
         return response()->json(['data' => $this->tenantPayload($tenant)]);
+    }
+
+    /** Opens or closes "Start your free trial" for new clinics. Read it at GET /api/auth/signup. */
+    public function updateSignup(Request $request): JsonResponse
+    {
+        $data = ['enabled' => (bool) $request->validate(['enabled' => ['required', 'boolean']])['enabled']];
+        $before = ['enabled' => SignupVerification::enabled()];
+
+        PlatformSetting::put(SignupVerification::SETTING, $data);
+        $this->audit->record('signup_setting_updated', Auth::guard('platform')->user(), $before, $data);
+
+        return response()->json(['data' => $data]);
     }
 
     public function currencies(): JsonResponse
@@ -182,6 +231,17 @@ class PlatformController extends Controller
             AuditLog::query()->where(fn ($q) => $q->where('actor_type', 'platform')->orWhereIn('event', ['tenant_provisioned']))
                 ->latest('id')->paginate(50)
         );
+    }
+
+    /** @return array<string, int> Clinics per current plan name. */
+    private function clinicsByPlan(): array
+    {
+        $tenants = Tenant::query()->get(['id', 'plan']);
+        $terms = $this->subscriptions->currentFor($tenants->pluck('id')->all());
+
+        return $tenants
+            ->countBy(fn (Tenant $t) => $terms->get($t->id)?->plan_name ?? ($t->plan === 'trial' ? 'Trial' : 'No subscription'))
+            ->all();
     }
 
     private function tenantPayload(Tenant $t): array

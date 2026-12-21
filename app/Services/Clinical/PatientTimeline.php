@@ -67,7 +67,7 @@ class PatientTimeline
                 ClinicalNote::query()->where('patient_id', $patient->id)->with('author:id,name')->latest('created_at')->limit(self::LIMIT_PER_SOURCE)->get()
                     // A note belongs at its session time, not when it was later signed.
                     ->each(fn (ClinicalNote $n) => $push('note', $n->id, $n->created_at, $n->status->value, [
-                        'pain_score' => $n->pain_score, 'author' => $n->author?->name,
+                        'pain_score' => $n->pain_score, 'author' => $n->author?->name, 'treatments' => $n->treatments ?? [],
                     ]));
             }
             if ($want('plan')) {

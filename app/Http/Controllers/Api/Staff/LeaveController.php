@@ -40,13 +40,17 @@ class LeaveController extends Controller
 
         $viewer = $request->user();
         $team = ($data['scope'] ?? 'team') === 'team' && $viewer->can('leave.approve');
-        $year = $data['year'] ?? CarbonImmutable::now($viewer->tenant->timezone)->year;
+        $today = CarbonImmutable::now($viewer->tenant->timezone);
+        $year = $data['year'] ?? $today->year;
 
         $page = LeaveRequest::query()
             ->when(! $team, fn ($q) => $q->where('user_id', $viewer->id))
             ->when($team && isset($data['user_id']), fn ($q) => $q->where('user_id', $data['user_id']))
             ->when(isset($data['status']), fn ($q) => $q->where('status', $data['status']))
-            ->whereYear('start_date', $year)
+            // By default: this year's requests plus anything still to come (a January leave applied for in December).
+            ->when(isset($data['year']),
+                fn ($q) => $q->whereYear('start_date', $year),
+                fn ($q) => $q->where(fn ($w) => $w->whereYear('start_date', $year)->orWhere('end_date', '>=', $today->toDateString())))
             ->with(self::RELATIONS)
             ->orderByRaw("CASE WHEN status = 'pending' THEN 0 ELSE 1 END")
             ->latest('start_date')
@@ -123,7 +127,7 @@ class LeaveController extends Controller
             'user_id' => ['nullable', 'integer'],
             'year' => ['nullable', 'integer', 'between:2000,2100'],
         ]);
-        $userId = $data['user_id'] ?? $request->user()->id;
+        $userId = (int) ($data['user_id'] ?? $request->user()->id);
         abort_unless($userId === $request->user()->id || $request->user()->can('leave.approve'), 403);
 
         return response()->json(['data' => $this->leave->balances($userId, $data['year'] ?? CarbonImmutable::now($request->user()->tenant->timezone)->year)]);

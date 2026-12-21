@@ -2,19 +2,26 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Enums\AppointmentStatus;
 use App\Enums\NoteStatus;
+use App\Enums\TreatmentPlanStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\AssessmentResource;
 use App\Http\Resources\ClinicalNoteResource;
 use App\Http\Resources\ProgressEntryResource;
+use App\Models\Appointment;
 use App\Models\Assessment;
 use App\Models\ClinicalNote;
 use App\Models\Patient;
 use App\Models\ProgressEntry;
+use App\Models\TreatmentPlan;
 use App\Services\Clinical\ClinicalRecordService;
+use App\Services\Scheduling\BookingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
 
@@ -25,7 +32,14 @@ use Illuminate\Validation\Rule;
  */
 class ClinicalController extends Controller
 {
-    public function __construct(private readonly ClinicalRecordService $records) {}
+    /** Common treatments offered as one-tap choices; any other text is accepted too. */
+    public const TREATMENTS = [
+        'Manual therapy', 'Joint mobilisation', 'Soft tissue release', 'Strengthening', 'Stretching', 'Mobility exercise',
+        'Balance training', 'Gait training', 'Postural correction', 'IFT', 'TENS', 'Ultrasound', 'Hot pack', 'Cold pack',
+        'Dry needling', 'Kinesio taping', 'Cupping', 'Traction', 'Laser', 'Breathing exercises', 'Home exercise review',
+    ];
+
+    public function __construct(private readonly ClinicalRecordService $records, private readonly BookingService $booking) {}
 
     // ---- SOAP notes -------------------------------------------------------
 
@@ -33,18 +47,25 @@ class ClinicalController extends Controller
     {
         Gate::authorize('viewClinical', $patient);
 
-        return ClinicalNoteResource::collection(
-            ClinicalNote::query()->where('patient_id', $patient->id)
-                ->with(['author:id,name', 'addenda.author:id,name'])
-                ->latest('created_at')->latest('id')
-                ->paginate(20)
-        );
+        $page = ClinicalNote::query()->where('patient_id', $patient->id)
+            ->with(['author:id,name', 'addenda.author:id,name', 'treatmentPlan:id,title,planned_sessions,duration_weeks,frequency_per_week'])
+            ->latest('created_at')->latest('id')
+            ->paginate(20);
+        $this->numberSessions(collect($page->items()));
+
+        return ClinicalNoteResource::collection($page);
     }
 
     public function storeNote(Request $request, Patient $patient): JsonResponse
     {
         Gate::authorize('writeClinical', $patient);
         $data = $this->validateNote($request, $patient);
+
+        // A session usually belongs to the patient's current plan; save the therapist picking it.
+        if (! $request->has('treatment_plan_id')) {
+            $data['treatment_plan_id'] = TreatmentPlan::query()->where('patient_id', $patient->id)
+                ->where('status', TreatmentPlanStatus::Active)->latest('start_date')->value('id');
+        }
 
         $note = new ClinicalNote($data);
         $note->patient_id = $patient->id;
@@ -58,15 +79,24 @@ class ClinicalController extends Controller
 
         $this->recordPain($note->pain_score, $patient, $request);
 
-        return (new ClinicalNoteResource($note->load(['author:id,name', 'addenda'])))->response()->setStatusCode(201);
+        if ($request->boolean('complete_appointment') && $note->appointment_id) {
+            $this->completeAppointment(Appointment::query()->findOrFail($note->appointment_id), $request);
+        }
+
+        $note->load(['author:id,name', 'addenda', 'treatmentPlan']);
+        $this->numberSessions(collect([$note]));
+
+        return (new ClinicalNoteResource($note))->response()->setStatusCode(201);
     }
 
     public function updateNote(Request $request, ClinicalNote $note): ClinicalNoteResource
     {
         Gate::authorize('update', $note);
         $note->update($this->validateNote($request, $note->patient));
+        $note->load(['author:id,name', 'addenda', 'treatmentPlan']);
+        $this->numberSessions(collect([$note]));
 
-        return new ClinicalNoteResource($note->load(['author:id,name', 'addenda']));
+        return new ClinicalNoteResource($note);
     }
 
     public function destroyNote(ClinicalNote $note): JsonResponse
@@ -190,12 +220,67 @@ class ClinicalController extends Controller
             'assessment' => ['nullable', 'string', 'max:10000'],
             'plan' => ['nullable', 'string', 'max:10000'],
             'pain_score' => ['nullable', 'integer', 'between:0,10'],
+            'treatment_plan_id' => ['nullable', 'integer', Rule::exists('treatment_plans', 'id')->where('patient_id', $patient->id)],
+            'treatments' => ['nullable', 'array', 'max:30'],
+            'treatments.*' => ['string', 'max:64', 'distinct'],
             'sign' => ['sometimes', 'boolean'],
+            'complete_appointment' => ['sometimes', 'boolean'],
         ]);
 
-        unset($data['sign']);
+        unset($data['sign'], $data['complete_appointment']);
 
         return $data;
+    }
+
+    /** Treatments to offer as quick choices: the common list plus this clinic's own recent ones. */
+    public function treatmentOptions(): JsonResponse
+    {
+        Gate::authorize('clinical.view');
+        $used = ClinicalNote::query()->whereNotNull('treatments')->latest('id')->limit(300)->pluck('treatments')
+            ->flatten()->countBy()->sortDesc()->keys();
+
+        // The clinic's most used first, so the usual ones are one tap away.
+        return response()->json(['data' => $used->merge(self::TREATMENTS)->unique()->values()]);
+    }
+
+    /**
+     * "Session 5 of 12": each note's place among the notes of its plan.
+     *
+     * @param  Collection<int, ClinicalNote>  $notes
+     */
+    private function numberSessions(Collection $notes): void
+    {
+        $planIds = $notes->pluck('treatment_plan_id')->filter()->unique();
+        if ($planIds->isEmpty()) {
+            return;
+        }
+
+        $order = [];
+        $counts = [];
+        $rows = ClinicalNote::query()->whereIn('treatment_plan_id', $planIds)
+            ->orderBy('created_at')->orderBy('id')->get(['id', 'treatment_plan_id']);
+        foreach ($rows as $row) {
+            $order[$row->id] = $counts[$row->treatment_plan_id] = ($counts[$row->treatment_plan_id] ?? 0) + 1;
+        }
+
+        foreach ($notes as $note) {
+            $note->setAttribute('session_number', $order[$note->id] ?? null);
+        }
+    }
+
+    /** Finish the visit from the session screen: check in if needed, then complete. */
+    private function completeAppointment(Appointment $appointment, Request $request): void
+    {
+        Gate::authorize('update', $appointment);
+
+        DB::transaction(function () use ($appointment, $request) {
+            if (in_array($appointment->status, [AppointmentStatus::Scheduled, AppointmentStatus::Confirmed], true)) {
+                $appointment = $this->booking->transition($appointment, AppointmentStatus::CheckedIn, null, $request->user()->id);
+            }
+            if ($appointment->status->canTransitionTo(AppointmentStatus::Completed)) {
+                $this->booking->transition($appointment, AppointmentStatus::Completed, null, $request->user()->id);
+            }
+        });
     }
 
     private function validateAssessment(Request $request, Patient $patient): array

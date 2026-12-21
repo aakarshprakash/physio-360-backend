@@ -18,12 +18,15 @@ return [
     |
     */
 
-    'stateful' => explode(',', env('SANCTUM_STATEFUL_DOMAINS', sprintf(
+    // The current request host is always stateful: the SPA reaches the API through a
+    // same-origin proxy (Cloudflare Pages / nginx / Vite) that forwards the browser's host as
+    // X-Forwarded-Host, so whatever domain serves the frontend works without being listed.
+    // SANCTUM_STATEFUL_DOMAINS is only needed for a frontend that calls the API cross-origin.
+    'stateful' => array_values(array_filter(array_map('trim', explode(',', env('SANCTUM_STATEFUL_DOMAINS', sprintf(
         '%s%s',
         'localhost,localhost:3000,127.0.0.1,127.0.0.1:8000,::1',
         Sanctum::currentApplicationUrlWithPort(),
-        // Sanctum::currentRequestHost(),
-    ))),
+    )).Sanctum::currentRequestHost())))),
 
     /*
     |--------------------------------------------------------------------------
@@ -50,7 +53,7 @@ return [
     |
     */
 
-    'expiration' => null,
+    'expiration' => (int) env('SANCTUM_TOKEN_EXPIRATION', 60 * 24 * 90), // minutes: the mobile app asks for the password again every 90 days
 
     /*
     |--------------------------------------------------------------------------

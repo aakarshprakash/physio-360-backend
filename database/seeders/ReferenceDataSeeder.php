@@ -4,6 +4,8 @@ namespace Database\Seeders;
 
 use App\Auth\RoleRegistrar;
 use App\Models\Currency;
+use App\Models\SubscriptionPlan;
+use App\Services\Subscriptions\SubscriptionService;
 use Illuminate\Database\Seeder;
 
 /**
@@ -30,5 +32,10 @@ class ReferenceDataSeeder extends Seeder
         }
 
         $roles->sync();
+
+        // The plans and add-ons are the operator's to edit afterwards, so they are only seeded once.
+        if (! SubscriptionPlan::query()->where('code', SubscriptionService::FREE_PLAN)->exists()) {
+            $this->call(SubscriptionCatalogueSeeder::class);
+        }
     }
 }

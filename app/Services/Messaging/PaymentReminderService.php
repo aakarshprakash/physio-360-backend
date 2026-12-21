@@ -106,7 +106,8 @@ class PaymentReminderService
         $steps = array_map('intval', $config['days_after_due'] ?? [1, 7, 14]);
         $sent = 0;
 
-        $this->outstanding()->whereNotNull('due_date')->with(['patient', 'tenant'])->each(function (Invoice $invoice) use ($steps, $tenant, $channel, $config, &$sent) {
+        // Insurer bills are chased with the insurer by staff, never with the patient.
+        $this->outstanding()->where('payer_type', 'self')->whereNotNull('due_date')->with(['patient', 'tenant'])->each(function (Invoice $invoice) use ($steps, $tenant, $channel, $config, &$sent) {
             if (! in_array($invoice->daysOverdue($tenant->timezone), $steps, true)) {
                 return;
             }
