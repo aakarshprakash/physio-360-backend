@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Audit\AuditLogger;
 use App\Enums\InvoiceStatus;
 use App\Enums\PaymentMethod;
 use App\Http\Controllers\Controller;
@@ -22,6 +23,7 @@ use App\Services\Payments\RazorpayGateway;
 use App\Services\Pdf\PdfRenderer;
 use App\Support\AmountInWords;
 use App\Support\Money;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
@@ -37,6 +39,9 @@ use Symfony\Component\HttpFoundation\Response;
  */
 class InvoiceController extends Controller
 {
+    /** The "to invoice" list looks back this far; older visits are billed from the visit itself. */
+    private const UNINVOICED_DAYS = 60;
+
     private const RELATIONS = ['patient:id,first_name,last_name,mrn', 'items', 'payments.receiver:id,name', 'creditNotes'];
 
     /** Made up by the app per payment form: the same key twice records one payment. */
@@ -173,7 +178,10 @@ class InvoiceController extends Controller
             'idempotency_key' => $data['idempotency_key'] ?? null,
             'reference' => $data['reference'] ?? null,
             'notes' => $data['notes'] ?? null,
-            'received_at' => $data['received_at'] ?? now(),
+            // A back-dated "2026-03-01" means that day at the clinic, not midnight UTC (which is the day before west of UTC).
+            'received_at' => isset($data['received_at'])
+                ? CarbonImmutable::parse($data['received_at'], Branch::query()->findOrFail($invoice->branch_id)->effectiveTimezone())->utc()
+                : now(),
             'received_by' => $request->user()->id,
         ]);
 
@@ -226,6 +234,7 @@ class InvoiceController extends Controller
     public function pdf(Request $request, Invoice $invoice, PdfRenderer $pdf): Response
     {
         Gate::authorize('view', $invoice);
+        app(AuditLogger::class)->viewed($invoice);
 
         return self::renderPdf($invoice, $pdf, $request->input('lang', 'en'));
     }
@@ -317,7 +326,7 @@ class InvoiceController extends Controller
         $appointments = Appointment::query()
             ->visibleTo($request->user())
             ->where('status', 'completed')
-            ->where('completed_at', '>=', now()->subDays(60))
+            ->where('completed_at', '>=', now()->subDays(self::UNINVOICED_DAYS))
             ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('invoice_items')
                 ->join('invoices', 'invoices.id', '=', 'invoice_items.invoice_id')
                 ->whereColumn('invoice_items.tenant_id', 'appointments.tenant_id') // the index starts with tenant_id
@@ -337,7 +346,7 @@ class InvoiceController extends Controller
             'patient' => ['id' => $a->patient->id, 'full_name' => $a->patient->full_name, 'mrn' => $a->patient->mrn],
             'practitioner' => ['id' => $a->practitioner->id, 'name' => $a->practitioner->name],
             'service' => $a->service ? ['id' => $a->service->id, 'name' => $a->service->name, 'price_minor' => $a->service->price_minor] : null,
-        ])]);
+        ]), 'meta' => ['days' => self::UNINVOICED_DAYS]]);
     }
 
     public function patientPackages(Patient $patient): AnonymousResourceCollection
@@ -352,6 +361,7 @@ class InvoiceController extends Controller
     public function adjustPackage(Request $request, PatientPackage $package, PackageService $packages): PatientPackageResource
     {
         abort_unless($request->user()->can('billing.void'), 403);
+        Gate::authorize('viewBilling', $package->patient); // the patient's branches, as for reading the package
         $data = $request->validate([
             'sessions' => ['required', 'integer', 'between:-50,50', 'not_in:0'],
             'note' => ['required', 'string', 'max:255'],

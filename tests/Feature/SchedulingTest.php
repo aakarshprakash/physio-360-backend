@@ -3,9 +3,14 @@
 use App\Enums\AppointmentStatus;
 use App\Enums\Role;
 use App\Models\Appointment;
+use App\Models\AuditLog;
 use App\Models\Branch;
 use App\Models\Room;
+use App\Notifications\AppointmentNotification;
+use App\Services\Hr\WorkCalendar;
 use App\Services\Scheduling\BookingService;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Testing\TestResponse;
 
 beforeEach(function () {
@@ -217,4 +222,108 @@ it('stays consistent when two staff book the same slot (sequential race)', funct
 
     expect([$first->status(), $second->status()])->toBe([201, 409])
         ->and(inTenant($this->tenant, fn () => Appointment::query()->whereIn('status', AppointmentStatus::blockingValues())->count()))->toBe(1);
+});
+
+it('keeps clinic holidays free of bookings and slots unless staff override', function () {
+    $date = $this->at->toDateString();
+    $this->tenant->forceFill(['settings' => array_replace($this->tenant->fresh()->settings ?? [], ['holidays' => [['date' => $date, 'name' => 'Onam']]])])->save();
+
+    book()->assertUnprocessable()->assertJsonPath('code', 'clinic_holiday')
+        ->assertJsonPath('context.date', $date)->assertJsonPath('context.holiday', 'Onam');
+
+    actingAsStaff($this->owner)->getJson('/api/availability?'.http_build_query([
+        'practitioner_id' => $this->therapist->id, 'branch_id' => $this->branch->id, 'date' => $date, 'duration_minutes' => 45,
+    ]))->assertOk()->assertJsonCount(0, 'data');
+    freshBrowser()->getJson("/api/public/clinics/{$this->tenant->slug}/booking/slots?".http_build_query([
+        'branch_id' => $this->branch->id, 'service_id' => $this->service->id, 'date' => $date,
+    ]))->assertOk()->assertJsonCount(0, 'data');
+
+    book(['allow_holiday' => true])->assertCreated();
+});
+
+it('treats Sunday as open for booking until the clinic saves its own weekly off days', function () {
+    $id = book()->assertCreated()->json('data.id');
+    $sunday = $this->at->next(CarbonImmutable::SUNDAY)->setTime(10, 0)->format('Y-m-d\TH:i');
+
+    // The implicit [0] default only shapes HR counts.
+    actingAsStaff($this->owner)->putJson("/api/appointments/{$id}", ['local_start' => $sunday, 'allow_outside_hours' => true])
+        ->assertOk()->assertJsonPath('data.local_start', $sunday);
+    expect(inTenant($this->tenant, fn () => app(WorkCalendar::class)->isWorkingDay($this->at->next(CarbonImmutable::SUNDAY))))->toBeFalse();
+});
+
+it('refuses to move a visit onto a weekly off day unless staff override', function () {
+    $this->tenant->forceFill(['settings' => array_replace($this->tenant->fresh()->settings ?? [], ['weekly_off_days' => [0]])])->save();
+    $id = book()->assertCreated()->json('data.id');
+    $sunday = $this->at->next(CarbonImmutable::SUNDAY)->setTime(10, 0)->format('Y-m-d\TH:i');
+
+    actingAsStaff($this->owner)->putJson("/api/appointments/{$id}", ['local_start' => $sunday])
+        ->assertUnprocessable()->assertJsonPath('code', 'clinic_holiday')->assertJsonPath('context.holiday', null);
+    actingAsStaff($this->owner)->putJson("/api/appointments/{$id}", ['local_start' => $sunday, 'allow_holiday' => true, 'allow_outside_hours' => true])
+        ->assertOk()->assertJsonPath('data.local_start', $sunday);
+});
+
+it('does not undo a no-show onto a slot that was given to someone else', function () {
+    $id = book()->assertCreated()->json('data.id');
+    $this->travelTo($this->at->addMinutes(30));
+    actingAsStaff($this->owner)->postJson("/api/appointments/{$id}/status", ['status' => 'no_show'])->assertOk();
+    book(['patient_id' => patient($this->tenant)->id])->assertCreated(); // the freed slot is rebooked
+
+    actingAsStaff($this->owner)->postJson("/api/appointments/{$id}/status", ['status' => 'scheduled'])->assertStatus(409);
+    expect(inTenant($this->tenant, fn () => Appointment::query()->findOrFail($id)->status))->toBe(AppointmentStatus::NoShow);
+});
+
+it('lets staff undo a no-show on the same day and cancel after check-in, auditing each step', function () {
+    $id = book()->assertCreated()->assertJsonPath('data.patient.phone', $this->patient->phone)->json('data.id');
+    $go = fn (string $s, array $extra = []) => actingAsStaff($this->owner)->postJson("/api/appointments/{$id}/status", ['status' => $s] + $extra);
+
+    $this->travelTo($this->at->addMinutes(30));
+    $go('no_show')->assertOk()->assertJsonPath('data.allowed_transitions', ['scheduled', 'checked_in']);
+    $go('checked_in')->assertOk()->assertJsonPath('data.allowed_transitions', ['in_progress', 'completed', 'cancelled']);
+    $go('cancelled', ['reason' => 'Left before treatment'])->assertOk()->assertJsonPath('data.status', 'cancelled');
+
+    $steps = AuditLog::query()->where('tenant_id', $this->tenant->id)->where('auditable_type', 'Appointment')->where('auditable_id', $id)
+        ->where('event', 'updated')->orderBy('id')->get()->map(fn (AuditLog $log) => [$log->old_values['status'] ?? null, $log->new_values['status'] ?? null])->all();
+    expect($steps)->toBe([['scheduled', 'no_show'], ['no_show', 'checked_in'], ['checked_in', 'cancelled']]);
+});
+
+it('keeps a no-show final after its day', function () {
+    $id = book()->json('data.id');
+    $go = fn (string $s) => actingAsStaff($this->owner)->postJson("/api/appointments/{$id}/status", ['status' => $s]);
+
+    $this->travelTo($this->at->addHour());
+    $go('no_show')->assertOk();
+    $go('scheduled')->assertOk(); // same day: a late arrival
+    $go('no_show')->assertOk();
+
+    $this->travelTo($this->at->addDay());
+    actingAsStaff($this->owner)->getJson("/api/appointments/{$id}")->assertJsonPath('data.allowed_transitions', []);
+    $go('scheduled')->assertUnprocessable()->assertJsonPath('code', 'invalid_transition');
+    $go('checked_in')->assertUnprocessable();
+});
+
+it('tells the patient when staff move or cancel their visit', function () {
+    Notification::fake();
+    $this->patient->forceFill(['email' => 'anil@example.test'])->save();
+    $id = book()->assertCreated()->json('data.id');
+    $sent = fn (string $kind) => Notification::assertSentOnDemand(AppointmentNotification::class,
+        fn ($n, $channels, $notifiable) => $n->kind === $kind && $notifiable->routes['mail'] === 'anil@example.test');
+
+    // A room change alone does not concern the patient.
+    $other = inTenant($this->tenant, fn () => Room::query()->create(['branch_id' => $this->branch->id, 'name' => 'Room 9']));
+    actingAsStaff($this->owner)->putJson("/api/appointments/{$id}", ['room_id' => $other->id])->assertOk();
+    Notification::assertSentOnDemandTimes(AppointmentNotification::class, 1); // only the booking confirmation
+
+    actingAsStaff($this->owner)->putJson("/api/appointments/{$id}", ['local_start' => $this->at->addHour()->format('Y-m-d\TH:i')])->assertOk();
+    $sent('rescheduled');
+    actingAsStaff($this->owner)->postJson("/api/appointments/{$id}/status", ['status' => 'cancelled', 'reason' => 'Therapist unwell'])->assertOk();
+    $sent('cancelled');
+});
+
+it('does not message a patient who opted out', function () {
+    Notification::fake();
+    $this->patient->forceFill(['email' => 'anil@example.test', 'messaging_opted_out_at' => now()])->save();
+    $id = book()->assertCreated()->json('data.id');
+
+    actingAsStaff($this->owner)->postJson("/api/appointments/{$id}/status", ['status' => 'cancelled', 'reason' => 'Clinic closed'])->assertOk();
+    Notification::assertNothingSent();
 });

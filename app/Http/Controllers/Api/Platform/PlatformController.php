@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Platform;
 
 use App\Audit\AuditLogger;
+use App\Auth\DummyHash;
 use App\Auth\PlatformTwoFactor;
 use App\Auth\SignupVerification;
 use App\Enums\TenantStatus;
@@ -22,6 +23,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
@@ -37,8 +39,9 @@ class PlatformController extends Controller
     public function __construct(private readonly AuditLogger $audit, private readonly SubscriptionService $subscriptions) {}
 
     /**
-     * First step: email and password. Signs nobody in; the answer says whether to ask for a code
-     * ("required") or to show the authenticator app setup first ("setup", with the secret and its QR code).
+     * First step: email and password. Signs nobody in; the answer is always {"two_factor": "required"}.
+     * An operator without an authenticator app gets a 422 on "email": it is set up on the server
+     * (platform:create-admin / platform:reset-2fa), never through the API.
      *
      * @unauthenticated
      */
@@ -48,6 +51,10 @@ class PlatformController extends Controller
 
         $guard = Auth::guard('platform');
         if (! $guard->validate(['email' => strtolower($credentials['email']), 'password' => $credentials['password']])) {
+            if (! $guard->getLastAttempted()) {
+                Hash::check($credentials['password'], DummyHash::value()); // unknown email: same cost as a wrong password
+            }
+            $this->audit->loginFailed($guard->getLastAttempted(), $credentials['email']); // console operators: application log only
             throw ValidationException::withMessages(['email' => __('auth.failed')]);
         }
         /** @var PlatformAdmin $admin */

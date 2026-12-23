@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Audit\AuditLogger;
 use App\Http\Controllers\Controller;
 use App\Models\Patient;
 use App\Services\Clinical\PatientTimeline;
@@ -21,6 +22,7 @@ class PatientTimelineController extends Controller
     public function __invoke(Request $request, Patient $patient, PatientTimeline $timeline): JsonResponse
     {
         Gate::authorize('view', $patient);
+        app(AuditLogger::class)->viewed($patient);
         $request->validate([
             'types' => ['nullable', 'array'],
             'types.*' => [Rule::in(PatientTimelineController::TYPES)],

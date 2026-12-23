@@ -33,16 +33,21 @@ class DocumentController extends Controller
 {
     public const MAX_UPLOAD_KB = 20480; // 20 MB
 
-    public const CATEGORIES = ['report', 'imaging', 'referral', 'prescription', 'insurance', 'consent', 'other'];
+    public const CATEGORIES = ['report', 'imaging', 'referral', 'prescription', 'insurance', 'consent', 'identity', 'other'];
+
+    /** Only staff who may read clinical records (clinical.view) see these; the front desk handles the rest. */
+    public const CLINICAL_CATEGORIES = ['report', 'imaging', 'referral', 'prescription'];
 
     public function __construct(private readonly AuditLogger $audit) {}
 
     public function index(Patient $patient): AnonymousResourceCollection
     {
-        Gate::authorize('viewClinical', $patient);
+        Gate::authorize('view', $patient);
 
         return DocumentResource::collection(
-            Document::query()->where('patient_id', $patient->id)->with('uploader:id,name')->latest()->get()
+            Document::query()->where('patient_id', $patient->id)
+                ->when(Gate::denies('viewClinical', $patient), fn ($q) => $q->whereNotIn('category', self::CLINICAL_CATEGORIES))
+                ->with('uploader:id,name')->latest()->get()
         );
     }
 
@@ -54,6 +59,7 @@ class DocumentController extends Controller
             'file' => ['required', 'file', 'max:'.self::MAX_UPLOAD_KB, 'mimes:pdf,jpg,jpeg,png,webp,heic,doc,docx'],
             'category' => ['required', Rule::in(DocumentController::CATEGORIES)],
         ]);
+        $this->authorizeCategory($data['category'], $patient);
 
         $file = $data['file'];
         app(SubscriptionService::class)->assertStorageRoom(app(TenantContext::class)->require(), (int) $file->getSize());
@@ -78,7 +84,8 @@ class DocumentController extends Controller
 
     public function download(Document $document): StreamedResponse
     {
-        Gate::authorize('viewClinical', $document->patient);
+        Gate::authorize('view', $document->patient);
+        $this->authorizeCategory($document->category, $document->patient);
         $this->audit->record('downloaded', $document);
 
         return Storage::disk(config('filesystems.private_disk'))->download($document->path, $document->original_name, [
@@ -92,6 +99,7 @@ class DocumentController extends Controller
     {
         Gate::authorize('view', $patient);
         abort_unless($patient->photo_path && Storage::disk(config('filesystems.private_disk'))->exists($patient->photo_path), 404);
+        $this->audit->viewed($patient);
 
         return Storage::disk(config('filesystems.private_disk'))->response($patient->photo_path, null, ['Cache-Control' => 'private, max-age=3600']);
     }
@@ -100,6 +108,7 @@ class DocumentController extends Controller
     {
         Gate::authorize('update', $patient);
         $data = $request->validate(['photo' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:8192']]);
+        app(SubscriptionService::class)->assertStorageRoom(app(TenantContext::class)->require(), (int) $data['photo']->getSize());
 
         $disk = Storage::disk(config('filesystems.private_disk'));
         $old = $patient->photo_path;
@@ -126,6 +135,7 @@ class DocumentController extends Controller
     public function destroy(Document $document): JsonResponse
     {
         Gate::authorize('update', $document->patient);
+        $this->authorizeCategory($document->category, $document->patient);
         abort_if($document->category === 'consent', 422, 'Consent documents cannot be deleted.');
 
         Storage::disk(config('filesystems.private_disk'))->delete($document->path);
@@ -152,10 +162,10 @@ class DocumentController extends Controller
         ]]);
     }
 
-    /** Sign in clinic on a tablet; the staff member is recorded as witness. */
+    /** Sign in clinic on a tablet; the staff member is recorded as witness. The patient signs, so viewing rights suffice. */
     public function signConsent(Request $request, Patient $patient, ConsentService $consents): JsonResponse
     {
-        Gate::authorize('update', $patient);
+        Gate::authorize('view', $patient);
 
         $data = $request->validate([
             'consent_template_id' => ['required', 'integer'],
@@ -178,9 +188,17 @@ class DocumentController extends Controller
         return (new ConsentSignatureResource($signature->load('witness:id,name')))->response()->setStatusCode(201);
     }
 
+    private function authorizeCategory(string $category, Patient $patient): void
+    {
+        if (in_array($category, self::CLINICAL_CATEGORIES, true)) {
+            Gate::authorize('viewClinical', $patient);
+        }
+    }
+
     public function consentSignature(ConsentSignature $signature): StreamedResponse
     {
         Gate::authorize('view', $signature->patient);
+        $this->audit->viewed($signature);
 
         return Storage::disk(config('filesystems.private_disk'))->response($signature->signature_path, 'signature.png', [
             'Content-Type' => 'image/png',

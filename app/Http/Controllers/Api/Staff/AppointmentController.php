@@ -4,16 +4,15 @@ namespace App\Http\Controllers\Api\Staff;
 
 use App\Enums\AppointmentStatus;
 use App\Enums\AppointmentType;
-use App\Exceptions\DomainRuleViolation;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AppointmentRequest;
 use App\Http\Resources\AppointmentResource;
 use App\Http\Resources\InvoiceResource;
 use App\Http\Resources\RoomResource;
+use App\Jobs\SendAppointmentUpdate;
 use App\Models\Appointment;
 use App\Models\Branch;
 use App\Models\Invoice;
-use App\Models\InvoiceItem;
 use App\Models\Patient;
 use App\Models\Room;
 use App\Models\Service;
@@ -71,6 +70,7 @@ class AppointmentController extends Controller
             ->when($request->filled('patient_id'), fn ($q) => $q->where('patient_id', $request->integer('patient_id')))
             ->when($request->filled('statuses'), fn ($q) => $q->whereIn('status', $request->input('statuses')))
             ->with(self::RELATIONS)
+            ->withExists('packageSession as covered_by_package')
             ->orderBy('starts_at')
             ->limit(2000)
             ->get();
@@ -157,7 +157,11 @@ class AppointmentController extends Controller
 
         abort_unless($request->user()->canAccessBranch((int) $merged['branch_id']), 403);
 
+        $before = [$appointment->starts_at->getTimestamp(), $appointment->practitioner_id, $appointment->branch_id];
         $updated = $this->booking->reschedule($appointment, $this->toBookingRequest($merged));
+        if ([$updated->starts_at->getTimestamp(), $updated->practitioner_id, $updated->branch_id] !== $before) {
+            SendAppointmentUpdate::dispatch($updated->id, 'rescheduled');
+        }
 
         return new AppointmentResource($updated->load(self::RELATIONS));
     }
@@ -173,6 +177,9 @@ class AppointmentController extends Controller
         ]);
 
         $updated = $this->booking->transition($appointment, AppointmentStatus::from($data['status']), $data['reason'] ?? null, $request->user()->id);
+        if ($updated->status === AppointmentStatus::Cancelled) {
+            SendAppointmentUpdate::dispatch($updated->id, 'cancelled');
+        }
 
         return new AppointmentResource($updated->load(self::RELATIONS));
     }
@@ -183,15 +190,7 @@ class AppointmentController extends Controller
         Gate::authorize('view', $appointment);
         Gate::authorize('create', Invoice::class);
 
-        $alreadyBilled = InvoiceItem::query()
-            ->where('appointment_id', $appointment->id)
-            ->whereHas('invoice', fn ($q) => $q->where('status', '!=', 'void'))
-            ->exists();
-
-        if ($alreadyBilled) {
-            throw new DomainRuleViolation('This appointment is already on an invoice.', 'already_invoiced');
-        }
-
+        // createDraft refuses a visit that is already invoiced or was paid with a package session.
         $service = $appointment->service_id ? Service::query()->find($appointment->service_id) : null;
 
         $invoice = $invoices->createDraft([
@@ -284,6 +283,7 @@ class AppointmentController extends Controller
             bookedVia: 'staff',
             allowOutsideHours: (bool) ($data['allow_outside_hours'] ?? false),
             ignoreAppointmentId: $data['ignore_appointment_id'] ?? null,
+            allowHoliday: (bool) ($data['allow_holiday'] ?? false) && (bool) request()->user()?->can('appointments.manage'),
         );
     }
 }

@@ -3,18 +3,19 @@
 namespace App\Services\Scheduling;
 
 use App\Models\Appointment;
+use App\Services\Hr\WorkCalendar;
 use Carbon\CarbonImmutable;
 
 /**
  * Free slots for a practitioner on a local date: working hours minus busy
- * windows, on a fixed grid. Advisory only: the authoritative check happens
+ * windows, on a fixed grid. None on clinic holidays or weekly off days. Advisory only: the authoritative check happens
  * under row locks in BookingService.
  */
 class AvailabilityService
 {
     public const GRID_MINUTES = 15;
 
-    public function __construct(private readonly WorkingHours $workingHours) {}
+    public function __construct(private readonly WorkingHours $workingHours, private readonly WorkCalendar $calendar) {}
 
     /**
      * @return list<array{local_start: string, starts_at: string}>
@@ -22,7 +23,7 @@ class AvailabilityService
     public function slots(int $practitionerId, int $branchId, CarbonImmutable $localDate, string $timezone, int $durationMinutes, int $minLeadMinutes = 0): array
     {
         $day = CarbonImmutable::parse($localDate->toDateString(), $timezone);
-        $intervals = $this->workingHours->intervalsFor($practitionerId, $branchId, $day);
+        $intervals = $this->calendar->isBookable($day) ? $this->workingHours->intervalsFor($practitionerId, $branchId, $day) : [];
 
         if ($intervals === []) {
             return [];

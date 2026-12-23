@@ -15,7 +15,12 @@ it('allows only the documented appointment transitions', function (A $from, A $t
     [A::Scheduled, A::Completed, false],
     [A::Completed, A::Cancelled, false],
     [A::Cancelled, A::Scheduled, false],
-    [A::NoShow, A::CheckedIn, false],
+    // A no-show may be undone (same clinic day only: Appointment::allowedTransitions()); completed stays final.
+    [A::NoShow, A::CheckedIn, true],
+    [A::NoShow, A::Scheduled, true],
+    [A::NoShow, A::Completed, false],
+    [A::CheckedIn, A::Cancelled, true],
+    [A::Completed, A::Scheduled, false],
 ]);
 
 it('treats cancelled and no-show as non-blocking', function () {

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Audit\AuditLogger;
 use App\Http\Controllers\Controller;
 use App\Models\Branch;
 use App\Models\Payment;
@@ -22,6 +23,7 @@ class ReceiptController extends Controller
     {
         $payment->load(['invoice.patient', 'invoice.tenant', 'receiver:id,name']);
         Gate::authorize('view', $payment->invoice);
+        app(AuditLogger::class)->viewed($payment);
 
         return self::render($payment, $pdf, PdfRenderer::locale($request->input('lang')));
     }

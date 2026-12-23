@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Audit\AuditLogger;
 use App\Enums\AppointmentStatus;
 use App\Enums\InvoiceStatus;
 use App\Enums\TreatmentPlanStatus;
@@ -30,6 +31,7 @@ class PatientJourneyController extends Controller
     public function __invoke(Request $request, Patient $patient): JsonResponse
     {
         Gate::authorize('view', $patient);
+        app(AuditLogger::class)->viewed($patient);
         $user = $request->user();
         $clinical = $user->can('viewClinical', $patient);
 

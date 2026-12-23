@@ -6,6 +6,7 @@ use App\Enums\MessageChannel;
 use App\Models\Tenant;
 use App\Services\Messaging\TwilioGateway;
 use App\Services\Payments\RazorpayGateway;
+use App\Services\Subscriptions\SubscriptionService;
 use Illuminate\Http\Request;
 
 /** @mixin Tenant */
@@ -66,7 +67,9 @@ class TenantResource extends Resource
                     'include_payment_link' => (bool) $this->setting('payment_reminders.include_payment_link', false),
                 ],
             ],
-            'online_payments_enabled' => app(RazorpayGateway::class)->isConfigured($this->resource),
+            // Razorpay connected and the plan includes payment links (the API refuses links without it).
+            'online_payments_enabled' => app(RazorpayGateway::class)->isConfigured($this->resource)
+                && app(SubscriptionService::class)->entitlements($this->resource)->allows('payment_links'),
             'messaging' => [
                 'sms' => app(TwilioGateway::class)->isConfigured($this->resource, MessageChannel::Sms),
                 'whatsapp' => app(TwilioGateway::class)->isConfigured($this->resource, MessageChannel::WhatsApp),

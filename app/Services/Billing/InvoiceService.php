@@ -3,11 +3,15 @@
 namespace App\Services\Billing;
 
 use App\Enums\InvoiceStatus;
+use App\Enums\LedgerEntryType;
 use App\Enums\PaymentMethod;
 use App\Exceptions\DomainRuleViolation;
+use App\Models\Appointment;
 use App\Models\Branch;
 use App\Models\CreditNote;
 use App\Models\Invoice;
+use App\Models\InvoiceItem;
+use App\Models\PackageLedgerEntry;
 use App\Models\PackagePlan;
 use App\Models\Payment;
 use App\Models\Service;
@@ -288,6 +292,9 @@ class InvoiceService
             if ($unit < 0 || $lineDiscount < 0 || $lineDiscount > $gross) {
                 throw new DomainRuleViolation('Line '.($index + 1).': discount must be between 0 and the line amount.', 'invalid_line');
             }
+            if (isset($line['appointment_id'])) {
+                $this->assertAppointmentBillable((int) $line['appointment_id']);
+            }
 
             $net = $gross - $lineDiscount;
             $lineTax = Money::taxFor($net, $rate);
@@ -318,6 +325,27 @@ class InvoiceService
             'tax_minor' => $tax,
             'total_minor' => $total,
         ])->save();
+    }
+
+    /** A visit is billed once: on one non-void invoice, or by a session from a prepaid package. */
+    private function assertAppointmentBillable(int $appointmentId): void
+    {
+        // Serialises two invoices for one visit, and an invoice against the package debit on completion (which locks it too).
+        Appointment::query()->whereKey($appointmentId)->lockForUpdate()->first();
+
+        $invoiced = InvoiceItem::query()->where('appointment_id', $appointmentId)
+            ->whereHas('invoice', fn ($q) => $q->where('status', '!=', InvoiceStatus::Void))
+            ->exists();
+        if ($invoiced) {
+            throw new DomainRuleViolation('This appointment is already on an invoice.', 'already_invoiced');
+        }
+
+        $coveredByPackage = PackageLedgerEntry::query()->where('appointment_id', $appointmentId)
+            ->where('entry_type', LedgerEntryType::SessionDebit)
+            ->exists();
+        if ($coveredByPackage) {
+            throw new DomainRuleViolation('This appointment was paid for with a session from the patient\'s package.', 'covered_by_package');
+        }
     }
 
     /** What this same payment form recorded before, if it was sent twice. Call with the invoice locked. */

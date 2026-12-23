@@ -91,9 +91,10 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
     Route::post('patients/{patient}/documents', [DocumentController::class, 'store']);
     Route::get('patients/{patient}/consents', [DocumentController::class, 'consents']);
     Route::post('patients/{patient}/consents', [DocumentController::class, 'signConsent']);
-    Route::get('patients/{patient}/packages', [InvoiceController::class, 'patientPackages'])->middleware('feature:packages');
+    // Reads stay open after a downgrade so a clinic never loses sight of its records; only writes need the feature.
+    Route::get('patients/{patient}/packages', [InvoiceController::class, 'patientPackages']);
+    Route::get('patients/{patient}/insurance-policies', [InsurancePolicyController::class, 'index']);
     Route::middleware('feature:insurance')->group(function () {
-        Route::get('patients/{patient}/insurance-policies', [InsurancePolicyController::class, 'index']);
         Route::post('patients/{patient}/insurance-policies', [InsurancePolicyController::class, 'store']);
         Route::put('patients/{patient}/insurance-policies/{policy}', [InsurancePolicyController::class, 'update']);
     });
@@ -120,8 +121,9 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
     Route::get('treatment-plans/{plan}/adherence', [TreatmentPlanController::class, 'adherence']);
     Route::get('treatment-plans/{plan}/pdf', [TreatmentPlanController::class, 'pdf']);
     Route::get('exercises', [ExerciseController::class, 'index']);
-    Route::post('exercises', [ExerciseController::class, 'store']);
-    Route::put('exercises/{exercise}', [ExerciseController::class, 'update']);
+    // The basic library (Free) is the built-in exercises only: no custom exercises or video links.
+    Route::post('exercises', [ExerciseController::class, 'store'])->middleware('feature:exercise_library,full');
+    Route::put('exercises/{exercise}', [ExerciseController::class, 'update'])->middleware('feature:exercise_library,full');
 
     // Enquiries (leads)
     Route::get('enquiries', [EnquiryController::class, 'index']);
@@ -167,7 +169,7 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
     Route::post('packages/{package}/adjust', [InvoiceController::class, 'adjustPackage'])->middleware('feature:packages');
 
     Route::get('payments/{payment}/receipt', ReceiptController::class);
-    Route::get('packages', [PackageController::class, 'index'])->middleware('feature:packages');
+    Route::get('packages', [PackageController::class, 'index']);
 
     // Consultations, prescriptions & timeline
     Route::get('consultations', [ConsultationController::class, 'index']);
@@ -189,8 +191,8 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
     Route::get('treatment-options', [ClinicalController::class, 'treatmentOptions']);
 
     // Messaging & payment reminders
+    Route::get('messages', [MessageController::class, 'index']);
     Route::middleware('feature:messaging')->group(function () {
-        Route::get('messages', [MessageController::class, 'index']);
         Route::post('messages', [MessageController::class, 'store'])->middleware('throttle:messaging');
         Route::post('messages/preview', [MessageController::class, 'preview']);
         Route::get('message-templates', [MessageController::class, 'templates']);
@@ -198,9 +200,10 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
         Route::put('message-templates/{template}', [MessageController::class, 'updateTemplate']);
         Route::get('payment-reminders', [PaymentReminderController::class, 'index']);
         Route::post('payment-reminders', [PaymentReminderController::class, 'send'])->middleware('throttle:messaging');
-        Route::post('invoices/{invoice}/share', [BillShareController::class, 'invoice'])->middleware('throttle:messaging');
-        Route::post('payments/{payment}/share', [BillShareController::class, 'receipt'])->middleware('throttle:messaging');
     });
+    // Every plan can prepare a share link; BillShareController sends it automatically only with messaging.
+    Route::post('invoices/{invoice}/share', [BillShareController::class, 'invoice'])->middleware('throttle:messaging');
+    Route::post('payments/{payment}/share', [BillShareController::class, 'receipt'])->middleware('throttle:messaging');
 
     // Staff self-service & HR
     // HR & Payroll is an add-on (or part of a custom plan).
@@ -244,10 +247,11 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
     Route::get('reports/summary', [ReportController::class, 'summary']);
     Route::get('reports/export', [ReportController::class, 'exportSummary'])->middleware('feature:advanced_reports');
     // Free has no exports; Starter's "limited" exports are these two lists, and the report export is Growth and up.
-    Route::get('exports/patients', [ReportController::class, 'exportPatients'])->middleware('feature:data_exports');
-    Route::get('exports/invoices', [ReportController::class, 'exportInvoices'])->middleware('feature:data_exports');
+    // A read-only clinic, or one waiting to close, can always export these two lists.
+    Route::get('exports/patients', [ReportController::class, 'exportPatients'])->middleware('feature:data_exports,leaving');
+    Route::get('exports/invoices', [ReportController::class, 'exportInvoices'])->middleware('feature:data_exports,leaving');
     Route::get('feedback', [ReportController::class, 'feedback']);
-    Route::get('audit-logs', [ReportController::class, 'audit'])->middleware('feature:audit_logs');
+    Route::get('audit-logs', [ReportController::class, 'audit']);
 
     // Team & settings
     Route::get('staff', [StaffController::class, 'index']);
@@ -284,19 +288,20 @@ Route::middleware(['auth:sanctum', 'tenant', 'subscription', 'throttle:api'])->g
         Route::get('services', [SettingsController::class, 'services']);
         Route::post('services', [SettingsController::class, 'storeService']);
         Route::put('services/{service}', [SettingsController::class, 'updateService']);
+        Route::get('package-plans', [SettingsController::class, 'packagePlans']);
+        Route::get('insurance-payers', [SettingsController::class, 'payers']);
         Route::middleware('feature:packages')->group(function () {
-            Route::get('package-plans', [SettingsController::class, 'packagePlans']);
             Route::post('package-plans', [SettingsController::class, 'storePackagePlan']);
             Route::put('package-plans/{plan}', [SettingsController::class, 'updatePackagePlan']);
         });
         Route::middleware('feature:insurance')->group(function () {
-            Route::get('insurance-payers', [SettingsController::class, 'payers']);
             Route::post('insurance-payers', [SettingsController::class, 'storePayer']);
             Route::put('insurance-payers/{payer}', [SettingsController::class, 'updatePayer']);
         });
         Route::get('consent-templates', [SettingsController::class, 'consentTemplates']);
-        Route::post('consent-templates', [SettingsController::class, 'storeConsentTemplate']);
-        Route::put('consent-templates/{template}', [SettingsController::class, 'updateConsentTemplate']);
+        // Basic digital consent (Free) uses the default template as provided.
+        Route::post('consent-templates', [SettingsController::class, 'storeConsentTemplate'])->middleware('feature:digital_consent,full');
+        Route::put('consent-templates/{template}', [SettingsController::class, 'updateConsentTemplate'])->middleware('feature:digital_consent,full');
     });
 });
 
@@ -309,6 +314,8 @@ Route::prefix('patient')->group(function () {
     Route::get('clinics/{slug}', [PortalAuthController::class, 'clinic'])->middleware('throttle:login');
     Route::post('auth/login', [PortalAuthController::class, 'login'])->middleware('throttle:login');
     Route::post('auth/activate', [PortalAuthController::class, 'activate'])->middleware('throttle:login');
+    Route::post('auth/forgot', [PortalAuthController::class, 'forgot'])->middleware('throttle:portal-reset');
+    Route::post('auth/reset', [PortalAuthController::class, 'reset'])->middleware('throttle:portal-reset');
 
     Route::middleware(['auth:patient', 'tenant:patient', 'subscription', 'feature:patient_portal', 'throttle:api'])->group(function () {
         Route::post('auth/logout', [PortalAuthController::class, 'logout']);
@@ -325,7 +332,7 @@ Route::prefix('patient')->group(function () {
         Route::post('progress', [PortalController::class, 'reportPain']);
         Route::get('invoices', [PortalController::class, 'invoices']);
         Route::get('invoices/{invoice}/pdf', [PortalController::class, 'invoicePdf']);
-        Route::post('invoices/{invoice}/pay', [PortalController::class, 'payInvoice']);
+        Route::post('invoices/{invoice}/pay', [PortalController::class, 'payInvoice'])->middleware('feature:payment_links');
         Route::get('consents', [PortalController::class, 'consents']);
         Route::post('consents/{template}/sign', [PortalController::class, 'signConsent']);
         Route::post('feedback', [PortalController::class, 'feedback']);

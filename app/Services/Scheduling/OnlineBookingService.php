@@ -142,7 +142,8 @@ class OnlineBookingService
             'privacy_notice_version' => ! empty($data['consent']) ? config('privacy.notice_version') : null,
         ]));
 
-        if ($settings['mode'] === 'instant') {
+        // An anonymous visitor is never attached to an existing record: a phone match waits for the front desk to confirm.
+        if ($settings['mode'] === 'instant' && $this->matchingPatients($request)->isEmpty()) {
             try {
                 return $this->confirm($request, null);
             } catch (SlotConflict) {

@@ -28,9 +28,16 @@ it('ticks steps by itself when the clinic does the work', function () {
     expect($steps['patient'])->toBeTrue()->and($steps['profile'])->toBeTrue()->and($steps['invoice'])->toBeFalse();
 });
 
+it('ticks online booking while it is on, as it is for a new clinic', function () {
+    expect(guideSteps(actingAsStaff($this->owner)->getJson('/api/setup-guide'))['booking'])->toBeTrue();
+
+    $this->tenant->forceFill(['settings' => [...($this->tenant->settings ?? []), 'online_booking' => ['enabled' => false]]])->save();
+    expect(guideSteps(actingAsStaff($this->owner)->getJson('/api/setup-guide'))['booking'])->toBeFalse();
+});
+
 it('lets the owner mark a step done and hide the guide', function () {
-    $res = actingAsStaff($this->owner)->postJson('/api/setup-guide', ['done' => 'booking'])->assertOk();
-    expect(guideSteps($res)['booking'])->toBeTrue();
+    $res = actingAsStaff($this->owner)->postJson('/api/setup-guide', ['done' => 'team'])->assertOk();
+    expect(guideSteps($res)['team'])->toBeTrue();
 
     actingAsStaff($this->owner)->postJson('/api/setup-guide', ['dismissed' => true])->assertOk()->assertJsonPath('data.dismissed', true);
     actingAsStaff($this->owner)->getJson('/api/setup-guide')->assertJsonPath('data.dismissed', true);

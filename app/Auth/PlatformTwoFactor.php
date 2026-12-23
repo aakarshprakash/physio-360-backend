@@ -6,18 +6,16 @@ use App\Audit\AuditLogger;
 use App\Exceptions\DomainRuleViolation;
 use App\Models\PlatformAdmin;
 use Illuminate\Contracts\Session\Session;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
-use Mpdf\QrCode\Output\Svg;
-use Mpdf\QrCode\QrCode;
 use PragmaRX\Google2FA\Google2FA;
 
 /**
  * Second step of the console sign-in: a 6-digit code from an authenticator app.
- * Every operator needs one, because the console controls every clinic. Whoever
- * has none yet sets it up at the next sign-in.
+ * Every operator needs one, because the console controls every clinic. The secret
+ * is only ever issued on the server (platform:create-admin, platform:reset-2fa),
+ * never over the API: a stolen password alone must not be enough to enrol a phone.
  */
 class PlatformTwoFactor
 {
@@ -31,27 +29,38 @@ class PlatformTwoFactor
 
     public function __construct(private readonly Google2FA $totp, private readonly AuditLogger $audit) {}
 
+    public const NOT_SET_UP = 'Two-factor authentication is not set up for this account. Ask an operator to run platform:reset-2fa.';
+
     /**
      * The password was right: remember who it was and ask for the code.
      *
-     * @return array{two_factor: string, secret?: string, qr?: string}
+     * @return array{two_factor: 'required'}
      */
     public function begin(Session $session, PlatformAdmin $admin): array
     {
-        $secret = $admin->two_factor_secret ? null : $this->totp->generateSecretKey(32);
-        $session->regenerate();
-        $session->put(self::SESSION_KEY, [
-            'admin' => $admin->id,
-            'at' => now()->getTimestamp(),
-            'secret' => $secret ? Crypt::encryptString($secret) : null,
-        ]);
-
-        if (! $secret) {
-            return ['two_factor' => 'required'];
+        if (! $admin->two_factor_secret) {
+            throw ValidationException::withMessages(['email' => self::NOT_SET_UP]);
         }
-        $svg = (new Svg)->output(new QrCode($this->totp->getQRCodeUrl('SYSNAC Console', $admin->email, $secret), 'M'), 220);
+        $session->regenerate();
+        $session->put(self::SESSION_KEY, ['admin' => $admin->id, 'at' => now()->getTimestamp()]);
 
-        return ['two_factor' => 'setup', 'secret' => $secret, 'qr' => 'data:image/svg+xml;base64,'.base64_encode($svg)];
+        return ['two_factor' => 'required'];
+    }
+
+    /**
+     * Give an operator a new authenticator secret (stored encrypted), replacing any old one.
+     * The caller shows the secret and URI once, on the server console.
+     *
+     * @return array{secret: string, uri: string}
+     */
+    public function enroll(PlatformAdmin $admin): array
+    {
+        $secret = $this->totp->generateSecretKey(32);
+        $admin->forceFill(['two_factor_secret' => $secret, 'two_factor_last_step' => null])->save();
+        RateLimiter::clear('platform-2fa:'.$admin->id);
+        $this->audit->record('platform_2fa_enabled', $admin);
+
+        return ['secret' => $secret, 'uri' => $this->totp->getQRCodeUrl('SYSNAC Console', $admin->email, $secret)];
     }
 
     /** Check the code and return the operator to sign in. */
@@ -66,20 +75,17 @@ class PlatformTwoFactor
         $limit = 'platform-2fa:'.$pending['admin'];
         abort_if(RateLimiter::hit($limit, self::LOCKOUT_SECONDS) > self::MAX_WRONG_CODES, 429, 'Too many wrong codes. Try again in 15 minutes.');
 
-        $setUp = false;
-        $admin = DB::transaction(function () use ($session, $pending, $code, &$setUp) {
+        $admin = DB::transaction(function () use ($session, $pending, $code) {
             $admin = PlatformAdmin::query()->lockForUpdate()->find($pending['admin']);
-            $setUp = $admin && ! $admin->two_factor_secret && $pending['secret'];
-            $secret = $setUp ? Crypt::decryptString($pending['secret']) : $admin?->two_factor_secret;
-            if (! $secret) {
-                $this->restart($session); // removed, or reset since the password was entered
+            if (! $admin?->two_factor_secret) {
+                $this->restart($session); // removed since the password was entered
             }
 
-            $step = $this->totp->verifyKeyNewer($secret, $code, $admin->two_factor_last_step ?? 0);
+            $step = $this->totp->verifyKeyNewer($admin->two_factor_secret, $code, $admin->two_factor_last_step ?? 0);
             if ($step === false) {
                 return null;
             }
-            $admin->forceFill(['two_factor_secret' => $secret, 'two_factor_last_step' => $step])->save();
+            $admin->forceFill(['two_factor_last_step' => $step])->save();
 
             return $admin;
         });
@@ -91,19 +97,20 @@ class PlatformTwoFactor
 
         RateLimiter::clear($limit);
         $session->forget(self::SESSION_KEY);
-        if ($setUp) {
-            $this->audit->record('platform_2fa_enabled', $admin);
-        }
 
         return $admin;
     }
 
-    /** A lost phone: the operator sets up a new one at the next sign-in. */
-    public function reset(PlatformAdmin $admin): void
+    /**
+     * A lost phone: the old secret stops working at once and a new one is issued.
+     *
+     * @return array{secret: string, uri: string}
+     */
+    public function reset(PlatformAdmin $admin): array
     {
-        $admin->forceFill(['two_factor_secret' => null, 'two_factor_last_step' => null])->save();
-        RateLimiter::clear('platform-2fa:'.$admin->id);
         $this->audit->record('platform_2fa_reset', $admin);
+
+        return $this->enroll($admin);
     }
 
     private function restart(Session $session): never

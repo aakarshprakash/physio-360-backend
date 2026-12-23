@@ -27,6 +27,8 @@ final class BookingRequest
         public readonly string $bookedVia = 'staff',
         public readonly bool $allowOutsideHours = false,
         public readonly ?int $ignoreAppointmentId = null,
+        /** Book on a clinic holiday or weekly off day anyway (staff with appointments.manage only). */
+        public readonly bool $allowHoliday = false,
     ) {}
 
     public function startsAtUtc(): CarbonImmutable
@@ -67,6 +69,7 @@ final class BookingRequest
             bookedVia: $this->bookedVia,
             allowOutsideHours: $this->allowOutsideHours,
             ignoreAppointmentId: $this->ignoreAppointmentId,
+            allowHoliday: $this->allowHoliday,
         );
     }
 }

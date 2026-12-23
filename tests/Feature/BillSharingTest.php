@@ -3,7 +3,9 @@
 use App\Enums\PaymentMethod;
 use App\Enums\Role;
 use App\Models\Message;
+use App\Models\SubscriptionPlan;
 use App\Services\Billing\InvoiceService;
+use App\Services\Subscriptions\SubscriptionService;
 
 beforeEach(function () {
     ['tenant' => $this->tenant, 'owner' => $this->owner, 'branch' => $this->branch] = clinic();
@@ -71,4 +73,30 @@ it('refuses drafts, bad channels and staff who cannot see billing', function () 
     [$invoice] = billToShare();
     actingAsStaff($this->owner)->postJson("/api/invoices/{$invoice->id}/share", ['channel' => 'fax'])->assertUnprocessable();
     actingAsStaff(staff($this->tenant, Role::Therapist))->postJson("/api/invoices/{$invoice->id}/share", ['channel' => 'sms'])->assertForbidden();
+});
+
+it('lets every plan prepare a share link but sends by email only with messaging', function () {
+    [$invoice, $payment] = billToShare(paid: true);
+    app(SubscriptionService::class)->assign($this->tenant, SubscriptionPlan::query()->where('code', 'free')->firstOrFail(), null);
+
+    $res = actingAsStaff($this->owner)->postJson("/api/invoices/{$invoice->id}/share", ['channel' => 'whatsapp'])->assertCreated()
+        ->assertJsonPath('data.status', 'manual');
+    expect($res->json('data.share_url'))->toStartWith('https://wa.me/');
+    actingAsStaff($this->owner)->postJson("/api/payments/{$payment->id}/share", ['channel' => 'sms'])->assertCreated()
+        ->assertJsonPath('data.status', 'manual');
+
+    actingAsStaff($this->owner)->postJson("/api/payments/{$payment->id}/share", ['channel' => 'email'])->assertForbidden()
+        ->assertJsonPath('code', 'feature_not_in_plan')->assertJsonPath('feature', 'messaging');
+});
+
+it('tells the patient an old link has expired', function () {
+    [$invoice] = billToShare();
+    $link = signedLinkIn(actingAsStaff($this->owner)->postJson("/api/invoices/{$invoice->id}/share", ['channel' => 'whatsapp'])->json('data.body'));
+
+    $this->travel(31)->days();
+    freshBrowser()->getJson($link)->assertForbidden()
+        ->assertJsonPath('message', 'This link has expired. Ask your clinic for a new one.')->assertJsonPath('code', 'link_expired');
+    // A forged link is still a plain refusal.
+    freshBrowser()->getJson(str_replace("/invoices/{$invoice->id}/", '/invoices/'.($invoice->id + 1).'/', $link))->assertForbidden()
+        ->assertJsonMissingPath('code');
 });

@@ -1,14 +1,32 @@
 <?php
 
+use App\Auth\DummyHash;
 use App\Enums\Role;
 use App\Models\PlatformAdmin;
 use Illuminate\Auth\Notifications\ResetPassword;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
 use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
 
 beforeEach(function () {
     ['tenant' => $this->tenant, 'owner' => $this->owner] = clinic();
+});
+
+it('checks a password hash even for an unknown email, so timing does not reveal accounts', function () {
+    $dummy = DummyHash::value();
+    Hash::partialMock()->shouldReceive('check')->once()->with('Whatever1', $dummy)->andReturn(false);
+
+    $this->postJson('/api/auth/login', ['email' => 'nobody@nowhere.test', 'password' => 'Whatever1'])->assertUnprocessable()->assertJsonValidationErrors('email');
+});
+
+it('keeps one stand-in hash across sign-in attempts (making one each time would show in the timing)', function () {
+    $this->postJson('/api/auth/login', ['email' => 'nobody@nowhere.test', 'password' => 'Whatever1'])->assertUnprocessable();
+    $dummy = DummyHash::value();
+
+    // The mock cannot make hashes, so a second make() would fail the request.
+    Hash::partialMock()->shouldReceive('check')->once()->with('Whatever2', $dummy)->andReturn(false);
+    $this->postJson('/api/auth/login', ['email' => 'nobody2@nowhere.test', 'password' => 'Whatever2'])->assertUnprocessable();
 });
 
 it('signs staff in with a session and returns their permissions', function () {
@@ -27,10 +45,13 @@ it('signs staff in with a session and returns their permissions', function () {
 
 it('starts a session for any frontend domain served through the same-origin proxy', function () {
     // Cloudflare Pages forwards the browser's host; the domain is not in SANCTUM_STATEFUL_DOMAINS.
+    // Forwarded headers count only from our own proxy, which proves itself with PROXY_SECRET.
+    config(['app.proxy_secret' => 'shared-secret']);
     $this->withHeaders([
         'Referer' => 'https://some-new-domain.example/login',
         'X-Forwarded-Host' => 'some-new-domain.example',
         'X-Forwarded-Proto' => 'https',
+        'X-Proxy-Secret' => 'shared-secret',
     ])->postJson('/api/auth/login', ['email' => $this->owner->email, 'password' => 'Secret123'])
         ->assertOk()
         ->assertJsonPath('data.user.email', $this->owner->email);

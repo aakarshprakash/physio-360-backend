@@ -108,7 +108,7 @@ class SubscriptionService
                 return new SubscriptionStatus(SubscriptionState::Active, isFree: true, planName: $limits->planName, maxBranches: $branches, maxStaff: $staff);
             }
 
-            return $this->statusFor($tenant, CarbonImmutable::parse($tenant->trial_ends_at->toDateString()), self::TRIAL_WARNING_DAYS, trial: true, maxBranches: $branches, maxStaff: $staff);
+            return $this->statusFor($tenant, CarbonImmutable::parse($tenant->trial_ends_at->toDateString()), self::TRIAL_WARNING_DAYS, trial: true, maxBranches: $branches, maxStaff: $staff, expiringFeatures: $this->lostOnFree($limits));
         }
 
         return new SubscriptionStatus(SubscriptionState::None);
@@ -195,7 +195,18 @@ class SubscriptionService
         );
     }
 
-    /** Refuse to book beyond the plan's appointments for the month the appointment falls in. */
+    /**
+     * While the plan caps appointments a month, serialise the clinic's bookings on its row, so two bookings with
+     * different practitioners cannot both take the last place. Take it before any other booking lock.
+     */
+    public function lockForAppointmentLimit(Tenant $tenant): void
+    {
+        if ($this->entitlements($tenant)->limit('appointments_per_month') !== null) {
+            $this->lock($tenant);
+        }
+    }
+
+    /** Refuse to book beyond the plan's appointments for the month the appointment falls in. Call under lockForAppointmentLimit(). */
     public function assertAppointmentRoom(Tenant $tenant, CarbonInterface $startsAt, ?int $exceptId = null): void
     {
         $limits = $this->entitlements($tenant);
@@ -435,7 +446,25 @@ class SubscriptionService
         return $term;
     }
 
-    private function statusFor(Tenant $tenant, CarbonImmutable $endsOn, int $warningDays, bool $trial = false, ?string $planName = null, ?int $maxBranches = null, ?int $maxStaff = null): SubscriptionStatus
+    /**
+     * Features the trial gives that the Free plan does not (or gives at a lower level).
+     * A paid term that ends goes read-only instead of moving to Free, so it lists nothing.
+     *
+     * @return list<string>
+     */
+    private function lostOnFree(Entitlements $now): array
+    {
+        // Once per service instance: the console lists 25 clinics' statuses with one instance (no N+1).
+        $free = once(fn () => SubscriptionPlan::query()->where('code', self::FREE_PLAN)->first());
+        if (! $free) {
+            return [];
+        }
+        $after = Entitlements::from($free, $free->name, []);
+
+        return array_values(array_filter(array_keys(Entitlements::FEATURES), fn (string $key) => $now->allows($key) && $after->level($key) !== $now->level($key)));
+    }
+
+    private function statusFor(Tenant $tenant, CarbonImmutable $endsOn, int $warningDays, bool $trial = false, ?string $planName = null, ?int $maxBranches = null, ?int $maxStaff = null, array $expiringFeatures = []): SubscriptionStatus
     {
         $daysLeft = (int) $this->today($tenant)->diffInDays($endsOn, false);
 
@@ -455,6 +484,7 @@ class SubscriptionService
             daysLeft: $daysLeft,
             maxBranches: $maxBranches,
             maxStaff: $maxStaff,
+            expiringFeatures: $expiringFeatures,
         );
     }
 

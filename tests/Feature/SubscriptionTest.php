@@ -6,10 +6,12 @@ use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Notifications\SubscriptionEndingNotification;
 use App\Services\Messaging\PaymentReminderService;
 use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantScope;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Notification;
 
 beforeEach(function () {
     // Midday in India, so "today" is the same date for the clinic and the server.
@@ -160,7 +162,8 @@ it('moves a clinic to the Free plan when its trial ends, keeping its records', f
         ->assertJsonPath('data.subscription.state', 'active')->assertJsonPath('data.subscription.is_trial', false)
         ->assertJsonPath('data.subscription.is_free', true)->assertJsonPath('data.entitlements.features.packages', false);
     // Growth features go, nothing is made read-only or deleted.
-    actingAsStaff($owner)->getJson('/api/packages')->assertForbidden()->assertJsonPath('code', 'feature_not_in_plan');
+    actingAsStaff($owner)->postJson('/api/settings/package-plans', [])->assertForbidden()->assertJsonPath('code', 'feature_not_in_plan');
+    actingAsStaff($owner)->getJson('/api/packages')->assertOk();
     actingAsStaff($owner)->getJson('/api/patients')->assertOk();
 
     // The operator can extend the trial.
@@ -246,4 +249,69 @@ it('sends no automatic payment reminders for a lapsed clinic', function () {
     $this->mock(PaymentReminderService::class)->shouldNotReceive('sendScheduled');
 
     $this->artisan('invoices:send-payment-reminders --force')->assertOk();
+});
+
+it('lets a clinic that is leaving export its lists even on a plan without exports', function () {
+    ['tenant' => $tenant, 'owner' => $owner] = clinic();
+    subscribedUntil($tenant, '2026-04-30', ['features' => ['data_exports' => 'none']]);
+
+    actingAsStaff($owner)->getJson('/api/exports/patients')->assertForbidden()->assertJsonPath('feature', 'data_exports');
+
+    // Waiting to close.
+    $tenant->forceFill(['closure_requested_at' => now()])->save();
+    actingAsStaff($owner)->getJson('/api/exports/patients')->assertOk();
+    actingAsStaff($owner)->getJson('/api/exports/invoices')->assertOk();
+    actingAsStaff($owner)->getJson('/api/reports/export')->assertForbidden();
+
+    // Read-only after the term lapsed.
+    $tenant->forceFill(['closure_requested_at' => null])->save();
+    $this->travelTo(CarbonImmutable::parse('2026-05-20 12:00', 'Asia/Kolkata'));
+    actingAsStaff($owner)->getJson('/api/auth/me')->assertJsonPath('data.subscription.state', 'expired');
+    actingAsStaff($owner)->getJson('/api/exports/invoices')->assertOk();
+});
+
+it('warns the owner and settings managers 3 days and 1 day before a plan ends, once each', function () {
+    Notification::fake();
+    ['tenant' => $tenant, 'owner' => $owner] = clinic();
+    $desk = staff($tenant, Role::Receptionist);
+    subscribedUntil($tenant, '2026-03-13');
+
+    $this->artisan('subscriptions:notify-ending')->expectsOutputToContain('Warned 1 clinic(s).')->assertSuccessful();
+    $this->artisan('subscriptions:notify-ending')->expectsOutputToContain('Warned 0 clinic(s).');
+    Notification::assertSentToTimes($owner, SubscriptionEndingNotification::class, 1);
+    Notification::assertSentTo($owner, SubscriptionEndingNotification::class, fn ($n) => $n->daysLeft === 3 && ! $n->isTrial && $n->endsOn === '2026-03-13');
+    Notification::assertNotSentTo($desk, SubscriptionEndingNotification::class);
+
+    $this->travelTo(CarbonImmutable::parse('2026-03-11 12:00', 'Asia/Kolkata')); // 2 days left: not a warning day
+    $this->artisan('subscriptions:notify-ending')->expectsOutputToContain('Warned 0 clinic(s).');
+    $this->travelTo(CarbonImmutable::parse('2026-03-12 12:00', 'Asia/Kolkata'));
+    $this->artisan('subscriptions:notify-ending')->expectsOutputToContain('Warned 1 clinic(s).');
+    Notification::assertSentToTimes($owner, SubscriptionEndingNotification::class, 2);
+});
+
+it('stays quiet once the clinic has renewed', function () {
+    Notification::fake();
+    ['tenant' => $tenant] = clinic();
+    subscribedUntil($tenant, '2026-03-13');
+    subscribedUntil($tenant, '2026-04-12', ['name' => 'Clinic (renewed)', 'code' => 'clinic-renewed']); // renewed before the warning went out
+
+    $this->artisan('subscriptions:notify-ending')->expectsOutputToContain('Warned 0 clinic(s).');
+    Notification::assertNothingSent();
+});
+
+it('tells a clinic on trial which features it will lose', function () {
+    Notification::fake();
+    ['tenant' => $tenant, 'owner' => $owner] = clinic(['plan' => 'trial']);
+    $tenant->forceFill(['trial_ends_at' => now()->addDays(3)])->save();
+
+    $features = actingAsStaff($owner)->getJson('/api/auth/me')->assertOk()->assertJsonPath('data.subscription.is_trial', true)
+        ->json('data.subscription.expiring_features');
+    expect($features)->toContain('packages', 'messaging')->not->toContain('hr_payroll');
+
+    $this->artisan('subscriptions:notify-ending')->expectsOutputToContain('Warned 1 clinic(s).');
+    Notification::assertSentTo($owner, SubscriptionEndingNotification::class, fn ($n) => $n->isTrial && in_array('packages', $n->losing, true));
+
+    // A paid plan going read-only lists no features: everything stops being editable.
+    subscribedUntil($tenant, '2026-03-13');
+    actingAsStaff($owner)->getJson('/api/auth/me')->assertJsonPath('data.subscription.expiring_features', []);
 });

@@ -2,6 +2,7 @@
 
 use App\Enums\Role;
 use App\Models\Branch;
+use App\Models\Patient;
 use App\Notifications\PortalInviteNotification;
 use Carbon\Carbon;
 
@@ -14,7 +15,10 @@ it('registers patients with sequential MRNs and validation', function () {
     $payload = ['first_name' => 'Anil', 'last_name' => 'Kumar', 'phone' => '+91 98765 43210', 'primary_branch_id' => $this->kochi->id, 'gender' => 'male', 'date_of_birth' => '1994-03-12'];
 
     actingAsStaff($this->owner)->postJson('/api/patients', $payload)->assertCreated()->assertJsonPath('data.mrn', 'P-1001')->assertJsonPath('data.age', Carbon::parse('1994-03-12')->age);
-    actingAsStaff($this->owner)->postJson('/api/patients', $payload)->assertCreated()->assertJsonPath('data.mrn', 'P-1002');
+    // Same phone again: staff are shown the existing record first, and can still register a new one.
+    actingAsStaff($this->owner)->postJson('/api/patients', $payload)->assertStatus(409)->assertJsonPath('code', 'possible_duplicate')
+        ->assertJsonPath('matches', [['id' => inTenant($this->tenant, fn () => Patient::query()->value('id')), 'name' => 'Anil Kumar', 'mrn' => 'P-1001']]);
+    actingAsStaff($this->owner)->postJson('/api/patients', $payload + ['allow_duplicate' => true])->assertCreated()->assertJsonPath('data.mrn', 'P-1002');
 
     actingAsStaff($this->owner)->postJson('/api/patients', ['first_name' => '', 'phone' => 'abc', 'primary_branch_id' => 999, 'date_of_birth' => '2999-01-01'])
         ->assertUnprocessable()->assertJsonValidationErrors(['first_name', 'phone', 'primary_branch_id', 'date_of_birth']);
@@ -84,4 +88,13 @@ it('hides revenue from staff without billing or report access', function () {
 
     actingAsStaff($this->owner)->getJson('/api/dashboard')->assertOk()
         ->assertJsonStructure(['data' => ['kpis' => ['today_appointments', 'active_patients', 'revenue_month_minor', 'pending_payments', 'patient_progress'], 'today', 'revenue_trend']]);
+});
+
+it('finds a possible duplicate by email across branches, even with another phone', function () {
+    $existing = patient($this->tenant, ['primary_branch_id' => $this->tvm->id, 'email' => 'Meera@Example.test', 'phone' => '+91 90000 11111']);
+    $payload = ['first_name' => 'Meera', 'phone' => '+91 90000 22222', 'email' => 'meera@example.test', 'primary_branch_id' => $this->kochi->id];
+
+    actingAsStaff($this->owner)->postJson('/api/patients', $payload)->assertStatus(409)
+        ->assertJsonPath('matches.0.id', $existing->id)->assertJsonPath('matches.0.mrn', $existing->mrn);
+    actingAsStaff($this->owner)->postJson('/api/patients', ['email' => 'someone@else.test'] + $payload)->assertCreated();
 });

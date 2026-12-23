@@ -3,7 +3,9 @@
 namespace App\Http\Controllers\Api\Staff;
 
 use App\Audit\AuditLogger;
+use App\Auth\DummyHash;
 use App\Auth\SignupVerification;
+use App\Auth\TrustedDevice;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\BranchResource;
 use App\Http\Resources\TenantResource;
@@ -47,8 +49,18 @@ class AuthController extends Controller
         ]);
 
         $guard = Auth::guard('web');
+        $email = strtolower($credentials['email']);
 
-        if (! $guard->attempt(['email' => strtolower($credentials['email']), 'password' => $credentials['password']], $request->boolean('remember'))) {
+        // The guard skips hashing for an unknown email (its 200 ms timebox is shorter than a bcrypt check),
+        // so hash anyway: the response time must not reveal which accounts exist.
+        if (! User::query()->withoutGlobalScope(TenantScope::class)->where('email', $email)->exists()) {
+            Hash::check($credentials['password'], DummyHash::value());
+            $this->audit->loginFailed(null, $credentials['email']);
+            throw ValidationException::withMessages(['email' => __('auth.failed')]);
+        }
+
+        if (! $guard->attempt(['email' => $email, 'password' => $credentials['password']], $request->boolean('remember'))) {
+            $this->audit->loginFailed($guard->getLastAttempted(), $credentials['email']);
             throw ValidationException::withMessages(['email' => __('auth.failed')]);
         }
 
@@ -65,10 +77,10 @@ class AuthController extends Controller
         $request->session()->put('authenticated_at', time());
         $user->forceFill(['last_login_at' => now()])->saveQuietly();
 
-        return $this->tenants->run($tenant, function () use ($user) {
+        return $this->tenants->run($tenant, function () use ($user, $request) {
             $this->audit->record('login', $user);
 
-            return response()->json(['data' => $this->mePayload($user)]);
+            return response()->json(['data' => $this->mePayload($user)])->withCookie(TrustedDevice::cookieFor($request));
         });
     }
 
@@ -165,7 +177,10 @@ class AuthController extends Controller
         /** @var User|null $user */
         $user = User::query()->withoutGlobalScope(TenantScope::class)->where('email', strtolower($credentials['email']))->first();
 
-        if (! $user || ! Hash::check($credentials['password'], $user->password)) {
+        // Hash even for an unknown email, so the response time does not reveal which accounts exist.
+        $valid = $user ? Hash::check($credentials['password'], $user->password) : Hash::check($credentials['password'], DummyHash::value()) && false;
+        if (! $valid) {
+            $this->audit->loginFailed($user, $credentials['email']);
             throw ValidationException::withMessages(['email' => __('auth.failed')]);
         }
 
@@ -176,11 +191,12 @@ class AuthController extends Controller
 
         $user->forceFill(['last_login_at' => now()])->saveQuietly();
 
-        return $this->tenants->run($tenant, function () use ($user, $credentials) {
+        return $this->tenants->run($tenant, function () use ($user, $credentials, $request) {
             $token = $user->createToken(Str::limit($credentials['device_name'], 90, ''));
             $this->audit->record('login', $user, [], ['channel' => 'mobile', 'device' => $credentials['device_name']]);
 
-            return response()->json(['token' => $token->plainTextToken, 'data' => $this->mePayload($user)]);
+            // Apps that keep cookies get the device cookie too; those that do not keep today's limits.
+            return response()->json(['token' => $token->plainTextToken, 'data' => $this->mePayload($user)])->withCookie(TrustedDevice::cookieFor($request));
         });
     }
 

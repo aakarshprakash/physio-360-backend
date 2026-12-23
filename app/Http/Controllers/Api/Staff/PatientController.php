@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Audit\AuditLogger;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\PatientRequest;
 use App\Http\Resources\PatientListResource;
@@ -83,6 +84,17 @@ class PatientController extends Controller
         Gate::authorize('create', Patient::class);
         abort_unless($request->user()->canAccessBranch($request->integer('primary_branch_id')), 403, 'You cannot register patients at this branch.');
 
+        if (! $request->boolean('allow_duplicate')) {
+            $matches = $this->patients->possibleDuplicates($request->validated('phone'), $request->validated('email'));
+            if ($matches->isNotEmpty()) {
+                return response()->json([
+                    'message' => 'A patient with this phone number or email is already registered. Open that record, or register a new patient anyway.',
+                    'code' => 'possible_duplicate',
+                    'matches' => $matches->map(fn (Patient $p) => ['id' => $p->id, 'name' => $p->full_name, 'mrn' => $p->mrn])->all(),
+                ], 409);
+            }
+        }
+
         $patient = $this->patients->create($request->validated());
 
         return (new PatientResource($patient->load('primaryPractitioner')))->response()->setStatusCode(201);
@@ -91,6 +103,7 @@ class PatientController extends Controller
     public function show(Patient $patient): PatientResource
     {
         Gate::authorize('view', $patient);
+        app(AuditLogger::class)->viewed($patient);
 
         return new PatientResource($patient->load('primaryPractitioner'));
     }
@@ -98,7 +111,8 @@ class PatientController extends Controller
     public function update(PatientRequest $request, Patient $patient): PatientResource
     {
         Gate::authorize('update', $patient);
-        $patient->update(PatientService::withConsent($request->validated(), $patient));
+        abort_if($request->filled('primary_branch_id') && ! $request->user()->canAccessBranch($request->integer('primary_branch_id')), 403, 'You cannot move patients to this branch.');
+        $this->patients->update($patient, $request->validated());
 
         return new PatientResource($patient->load('primaryPractitioner'));
     }

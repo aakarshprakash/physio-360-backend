@@ -46,7 +46,8 @@ class Messenger
      * @param  array{channel: MessageChannel, body: string, purpose?: string, subject?: ?string, patient?: ?Patient,
      *               recipient?: ?string, template_id?: ?int, invoice_id?: ?int, appointment_id?: ?int, branch_id?: ?int, sent_by?: ?int}  $data
      */
-    public function send(array $data, bool $allowManual = true): Message
+    /** $manualOnly: never hand the message to a gateway; staff send it from their own phone. */
+    public function send(array $data, bool $allowManual = true, bool $manualOnly = false): Message
     {
         $tenant = $this->context->require();
         $channel = $data['channel'];
@@ -66,7 +67,7 @@ class Messenger
                 : 'The patient has no valid mobile number.', 'no_recipient');
         }
 
-        $deliverable = $this->canDeliver($tenant, $channel);
+        $deliverable = ! $manualOnly && $this->canDeliver($tenant, $channel);
         if (! $deliverable && ! $allowManual) {
             throw new DomainRuleViolation('No gateway is configured for this channel.', 'channel_not_configured');
         }

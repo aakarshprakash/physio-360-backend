@@ -65,7 +65,7 @@ it('drops a voided invoice from its day', function () {
 it('counts a visit completed days later', function () {
     $therapist = staff($this->tenant, Role::Therapist);
     $appointment = inTenant($this->tenant, fn () => app(BookingService::class)->book(
-        bookingRequest($this->patient, $therapist, CarbonImmutable::parse($this->day.' 23:30', 'Asia/Kolkata'), ['allowOutsideHours' => true]),
+        bookingRequest($this->patient, $therapist, CarbonImmutable::parse($this->day.' 23:30', 'Asia/Kolkata'), ['allowOutsideHours' => true, 'allowHoliday' => true]),
     ));
     expect(reportTotals())->toMatchArray(['appointments_total' => 1, 'appointments_completed' => 0]);
 

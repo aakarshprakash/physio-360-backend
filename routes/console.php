@@ -6,7 +6,9 @@ use App\Models\Appointment;
 use App\Models\Branch;
 use App\Models\PlatformAdmin;
 use App\Models\Tenant;
+use App\Models\User;
 use App\Notifications\AppointmentNotification;
+use App\Notifications\SubscriptionEndingNotification;
 use App\Reports\DailySummaryService;
 use App\Services\Billing\PackageService;
 use App\Services\Messaging\PaymentReminderService;
@@ -16,7 +18,9 @@ use App\Services\Tenancy\ClinicClosure;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Database\Seeders\DemoSeeder;
+use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Str;
@@ -99,6 +103,30 @@ Artisan::command('invoices:send-payment-reminders {--force : Send now instead of
     $this->info("Sent {$sent} payment reminder(s).");
 })->purpose('Send automatic payment reminders for overdue invoices');
 
+Artisan::command('subscriptions:notify-ending', function (SubscriptionService $subscriptions) use ($eachTenant) {
+    $sent = 0;
+    $eachTenant(function (Tenant $tenant) use ($subscriptions, &$sent) {
+        $status = $subscriptions->status($tenant);
+        if ($status->isFree || $status->endsOn === null || ! in_array($status->daysLeft, [3, 1], true)) {
+            return; // nothing ends, or not a warning day (a renewal or plan change moves the end date)
+        }
+        // Claimed first, once per clinic, end date and warning, so reruns and parallel servers do not repeat it.
+        $claimed = DB::table('subscription_expiry_notices')->insertOrIgnore([
+            'tenant_id' => $tenant->id, 'ends_on' => $status->endsOn, 'days_before' => $status->daysLeft, 'sent_at' => now(),
+        ]);
+        if ($claimed === 0) {
+            return;
+        }
+
+        $managers = User::query()->where('is_active', true)->get()->filter(fn (User $user) => $user->can('settings.manage'));
+        Notification::send($managers, new SubscriptionEndingNotification(
+            $tenant->name, $status->isTrial, $status->planName, $status->endsOn, $status->daysLeft, (string) $status->readOnlyFrom, $status->expiringFeatures,
+        ));
+        $sent++;
+    });
+    $this->info("Warned {$sent} clinic(s).");
+})->purpose('Email clinic owners and settings managers 3 days and 1 day before a trial or plan ends');
+
 Artisan::command('appointments:rebase-timezones', function (BookingService $booking) use ($eachTenant) {
     $moved = 0;
     $eachTenant(function () use ($booking, &$moved) {
@@ -128,7 +156,14 @@ Artisan::command('clinics:close-due', function (ClinicClosure $closure) {
     return $failed ? 1 : 0;
 })->purpose('Erase the data of clinics whose closure grace period has passed');
 
-Artisan::command('platform:create-admin {email} {name} {--password=}', function () {
+/** Shown once, here only: the console API never reveals an authenticator secret. */
+$showAuthenticator = function (Command $command, array $enrolment) {
+    $command->warn('Add this to the authenticator app now (it is not shown again):');
+    $command->line("  Secret: {$enrolment['secret']}");
+    $command->line("  URI:    {$enrolment['uri']}");
+};
+
+Artisan::command('platform:create-admin {email} {name} {--password=}', function (PlatformTwoFactor $twoFactor) use ($showAuthenticator) {
     $password = $this->option('password') ?: Str::password(16);
     $admin = PlatformAdmin::query()->firstOrNew(['email' => strtolower($this->argument('email'))]);
     $admin->name = $this->argument('name');
@@ -138,20 +173,25 @@ Artisan::command('platform:create-admin {email} {name} {--password=}', function 
     if (! $this->option('password')) {
         $this->warn("Generated password: {$password}");
     }
+    if ($admin->two_factor_secret) {
+        $this->info('The existing authenticator app stays; run platform:reset-2fa to replace it.');
+    } else {
+        $showAuthenticator($this, $twoFactor->enroll($admin));
+    }
 })->purpose('Create or reset a SYSNAC console administrator');
 
-Artisan::command('platform:reset-2fa {email}', function (PlatformTwoFactor $twoFactor) {
+Artisan::command('platform:reset-2fa {email}', function (PlatformTwoFactor $twoFactor) use ($showAuthenticator) {
     $admin = PlatformAdmin::query()->where('email', strtolower($this->argument('email')))->first();
     if (! $admin) {
         $this->error('No console administrator has this email address.');
 
         return 1;
     }
-    $twoFactor->reset($admin);
-    $this->info("{$admin->email} sets up a new authenticator app at the next sign-in.");
+    $showAuthenticator($this, $twoFactor->reset($admin));
+    $this->info("The old authenticator app for {$admin->email} no longer works.");
 
     return 0;
-})->purpose('Let a console administrator who lost their phone set up a new authenticator app');
+})->purpose('Give a console administrator who lost their phone a new authenticator secret');
 
 Artisan::command('demo:refresh {--force : Allow on a production install}', function () {
     if (app()->isProduction() && ! $this->option('force')) {
@@ -176,5 +216,6 @@ Schedule::command('reports:summarize')->hourly()->withoutOverlapping()->onOneSer
 Schedule::command('packages:expire')->dailyAt('00:30')->onOneServer();
 Schedule::command('clinics:close-due')->dailyAt('02:30')->withoutOverlapping()->onOneServer();
 Schedule::command('invoices:send-payment-reminders')->hourlyAt(5)->withoutOverlapping()->onOneServer();
+Schedule::command('subscriptions:notify-ending')->dailyAt('03:30')->withoutOverlapping()->onOneServer(); // 09:00 in India
 Schedule::command('sanctum:prune-expired --hours=24')->daily();
 Schedule::command('queue:prune-failed --hours=168')->daily();

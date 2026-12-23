@@ -29,6 +29,8 @@ class AppointmentResource extends Resource
                 'id' => $this->patient->id,
                 'full_name' => $this->patient->full_name,
                 'mrn' => $this->patient->mrn,
+                // So the schedule can call or message the patient without opening (and audit-logging) the record.
+                'phone' => $this->patient->phone,
             ]),
             'practitioner' => $this->whenLoaded('practitioner', fn () => [
                 'id' => $this->practitioner->id,
@@ -49,8 +51,17 @@ class AppointmentResource extends Resource
             'checked_in_at' => $this->iso($this->checked_in_at),
             'completed_at' => $this->iso($this->completed_at),
             'cancelled_at' => $this->iso($this->cancelled_at),
-            'allowed_transitions' => array_map(fn ($s) => $s->value, $this->status->allowedTransitions()),
+            'allowed_transitions' => array_map(fn ($s) => $s->value, $this->resource->allowedTransitions()),
+            'covered_by_package' => $this->coveredByPackage(),
             'created_at' => $this->iso($this->created_at),
         ];
+    }
+
+    /** Paid with a package session, so it must not be invoiced. Lists preload it with withExists(). */
+    protected function coveredByPackage(): ?bool
+    {
+        $preloaded = $this->resource->getAttributes();
+
+        return array_key_exists('covered_by_package', $preloaded) ? (bool) $preloaded['covered_by_package'] : $this->packageSession()->exists();
     }
 }

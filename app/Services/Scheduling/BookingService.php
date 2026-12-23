@@ -11,6 +11,7 @@ use App\Models\Patient;
 use App\Models\Room;
 use App\Models\User;
 use App\Services\Billing\PackageService;
+use App\Services\Hr\WorkCalendar;
 use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
@@ -36,6 +37,7 @@ class BookingService
         private readonly ConflictDetector $conflicts,
         private readonly WorkingHours $workingHours,
         private readonly PackageService $packages,
+        private readonly WorkCalendar $calendar,
     ) {}
 
     public function book(BookingRequest $request, ?int $createdBy = null): Appointment
@@ -79,12 +81,17 @@ class BookingService
             /** @var Appointment $locked */
             $locked = Appointment::query()->whereKey($appointment->id)->lockForUpdate()->firstOrFail();
 
-            if (! $locked->status->canTransitionTo($to)) {
+            if (! in_array($to, $locked->allowedTransitions(), true)) {
                 throw new DomainRuleViolation(
                     "Cannot change an appointment from {$locked->status->value} to {$to->value}.",
                     'invalid_transition',
                     ['from' => $locked->status->value, 'to' => $to->value],
                 );
+            }
+
+            // A no-show frees its slot, so someone may have been booked into it since: undoing must not double-book.
+            if ($locked->status === AppointmentStatus::NoShow && in_array($to, AppointmentStatus::blocking(), true)) {
+                $this->assertSlotStillFree($locked);
             }
 
             $now = now();
@@ -205,9 +212,30 @@ class BookingService
         return true;
     }
 
+    private function assertSlotStillFree(Appointment $appointment): void
+    {
+        User::query()->whereKey($appointment->practitioner_id)->lockForUpdate()->first(); // same lock new bookings take
+        $conflicts = $this->conflicts->find(new BookingRequest(
+            patientId: $appointment->patient_id,
+            practitionerId: $appointment->practitioner_id,
+            branchId: $appointment->branch_id,
+            localStart: CarbonImmutable::parse($appointment->local_starts_at->format('Y-m-d H:i:s'), $appointment->timezone),
+            durationMinutes: $appointment->durationMinutes(),
+            timezone: $appointment->timezone,
+            roomId: $appointment->room_id,
+            travelBufferMinutes: (int) $appointment->travel_buffer_minutes,
+            ignoreAppointmentId: $appointment->id,
+        ));
+        if ($conflicts !== []) {
+            throw new SlotConflict($conflicts);
+        }
+    }
+
     private function withResourceLocks(BookingRequest $request, Closure $callback): mixed
     {
         return $this->transaction(function () use ($request, $callback) {
+            // Clinic row first, as patient and staff creation take it: one lock order, no deadlock.
+            app(SubscriptionService::class)->lockForAppointmentLimit(app(TenantContext::class)->require());
             $practitioner = User::query()->whereKey($request->practitionerId)->lockForUpdate()->first();
 
             if (! $practitioner || ! $practitioner->is_practitioner || ! $practitioner->is_active) {
@@ -241,6 +269,14 @@ class BookingService
             return;
         }
 
+        if ($problem['reason'] === 'clinic_holiday') {
+            $date = $request->localStart->startOfDay();
+            throw new DomainRuleViolation('The clinic is closed on that day.', 'clinic_holiday', [
+                'date' => $date->toDateString(),
+                'holiday' => $this->calendar->holidayName($date),
+            ]);
+        }
+
         if ($problem['reason'] === 'practitioner_on_leave') {
             throw new DomainRuleViolation('The practitioner is on approved leave at that time.', 'practitioner_on_leave');
         }
@@ -255,6 +291,10 @@ class BookingService
     /** @return array{reason: string, conflicts: list<array>}|null */
     private function problemWith(BookingRequest $request): ?array
     {
+        if (! $request->allowHoliday && ! $this->calendar->isBookable($request->localStart->startOfDay())) {
+            return ['reason' => 'clinic_holiday', 'conflicts' => []];
+        }
+
         // Approved leave is not overridable like working hours: cancel the leave instead.
         if ($this->workingHours->onLeaveDuring($request)) {
             return ['reason' => 'practitioner_on_leave', 'conflicts' => []];

@@ -9,11 +9,11 @@ use App\Exceptions\DomainRuleViolation;
 use App\Http\Controllers\Api\Staff\InvoiceController;
 use App\Http\Controllers\Api\Staff\TreatmentPlanController;
 use App\Http\Controllers\Controller;
-use App\Http\Resources\AppointmentResource;
 use App\Http\Resources\BranchResource;
 use App\Http\Resources\ConsentSignatureResource;
 use App\Http\Resources\ConsentTemplateResource;
-use App\Http\Resources\InvoiceResource;
+use App\Http\Resources\PortalAppointmentResource;
+use App\Http\Resources\PortalInvoiceResource;
 use App\Http\Resources\ProgressEntryResource;
 use App\Http\Resources\ServiceResource;
 use App\Http\Resources\TenantResource;
@@ -38,12 +38,14 @@ use App\Services\Pdf\PdfRenderer;
 use App\Services\Scheduling\AvailabilityService;
 use App\Services\Scheduling\BookingRequest;
 use App\Services\Scheduling\BookingService;
+use App\Services\Scheduling\OnlineBookingService;
 use App\Services\Scheduling\SlotConflict;
 use App\Services\Subscriptions\SubscriptionService;
 use App\Tenancy\TenantContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Validation\Rule;
 use Symfony\Component\HttpFoundation\Response;
@@ -60,6 +62,8 @@ class PortalController extends Controller
 
     public function __construct(private readonly TenantContext $tenants) {}
 
+    private const PORTAL_CLINIC_FIELDS = ['id', 'name', 'slug', 'email', 'phone', 'address', 'country_code', 'timezone', 'locale', 'logo_url', 'currency', 'online_payments_enabled'];
+
     public static function profile(Patient $patient): array
     {
         $tenant = Tenant::query()->with('currency')->findOrFail($patient->tenant_id);
@@ -74,7 +78,8 @@ class PortalController extends Controller
                 'phone' => $patient->phone,
                 'preferred_language' => $patient->preferred_language,
             ],
-            'clinic' => new TenantResource($tenant),
+            // What the patient app shows; not the clinic's internal settings, plan or messaging setup.
+            'clinic' => Arr::only((new TenantResource($tenant))->toArray(request()), self::PORTAL_CLINIC_FIELDS),
         ];
     }
 
@@ -93,8 +98,7 @@ class PortalController extends Controller
                 && ! app(SubscriptionService::class)->status($tenant)->isReadOnly(),
             'branches' => BranchResource::collection(Branch::query()->where('is_active', true)->orderBy('name')->get()),
             'services' => ServiceResource::collection(Service::query()->where('is_active', true)->orderBy('name')->get()),
-            'practitioners' => User::query()->where('is_practitioner', true)->where('is_active', true)
-                ->with('branches:id')->orderBy('name')->get()
+            'practitioners' => app(OnlineBookingService::class)->practitioners()
                 ->map(fn (User $u) => [
                     'id' => $u->id,
                     'name' => $u->name,
@@ -117,6 +121,7 @@ class PortalController extends Controller
         $tenant = $this->tenants->require();
         $branch = Branch::query()->where('is_active', true)->findOrFail($data['branch_id']);
         $service = Service::query()->where('is_active', true)->findOrFail($data['service_id']);
+        $this->assertBookablePractitioner((int) $data['practitioner_id'], $branch->id);
         $tz = $branch->effectiveTimezone();
 
         return response()->json(['data' => $availability->slots(
@@ -136,7 +141,7 @@ class PortalController extends Controller
 
         [$upcoming, $past] = $all->partition(fn (Appointment $a) => $a->ends_at->isFuture() && in_array($a->status, AppointmentStatus::blocking(), true));
 
-        $present = fn ($rows) => $rows->map(fn (Appointment $a) => (new AppointmentResource($a))->toArray($request) + [
+        $present = fn ($rows) => $rows->map(fn (Appointment $a) => (new PortalAppointmentResource($a))->toArray($request) + [
             'can_cancel' => $this->canCancel($a),
             'feedback_given' => $a->feedback !== null,
         ])->values();
@@ -172,6 +177,7 @@ class PortalController extends Controller
 
         $branch = Branch::query()->where('is_active', true)->findOrFail($data['branch_id']);
         $service = Service::query()->where('is_active', true)->findOrFail($data['service_id']);
+        $this->assertBookablePractitioner((int) $data['practitioner_id'], $branch->id);
         $tz = $branch->effectiveTimezone();
         $localStart = CarbonImmutable::createFromFormat('Y-m-d\TH:i', $data['local_start'], $tz)->startOfMinute();
 
@@ -199,10 +205,10 @@ class PortalController extends Controller
             throw new SlotConflict([], 'That time was just taken. Please choose another slot.');
         }
 
-        return (new AppointmentResource($appointment->load(['practitioner', 'service', 'room'])))->response()->setStatusCode(201);
+        return (new PortalAppointmentResource($appointment->load(['practitioner', 'service', 'room'])))->response()->setStatusCode(201);
     }
 
-    public function cancel(Request $request, Appointment $appointment, BookingService $booking): AppointmentResource
+    public function cancel(Request $request, Appointment $appointment, BookingService $booking): PortalAppointmentResource
     {
         abort_unless($appointment->patient_id === $this->patient()->id, 404);
 
@@ -213,7 +219,7 @@ class PortalController extends Controller
 
         $reason = $request->validate(['reason' => ['nullable', 'string', 'max:255']])['reason'] ?? 'Cancelled by patient';
 
-        return new AppointmentResource($booking->transition($appointment, AppointmentStatus::Cancelled, $reason)->load(['practitioner', 'service', 'room']));
+        return new PortalAppointmentResource($booking->transition($appointment, AppointmentStatus::Cancelled, $reason)->load(['practitioner', 'service', 'room']));
     }
 
     /** Active plans with today's completion state for each exercise. */
@@ -292,7 +298,7 @@ class PortalController extends Controller
 
     public function invoices(Request $request): JsonResponse
     {
-        return response()->json(['data' => InvoiceResource::collection(
+        return response()->json(['data' => PortalInvoiceResource::collection(
             Invoice::query()->where('patient_id', $this->patient()->id)
                 ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::Credited])
                 ->with('items')
@@ -381,6 +387,14 @@ class PortalController extends Controller
         ]);
 
         return response()->json(['message' => 'Thank you for your feedback.'], 201);
+    }
+
+    /** Patients book only practitioners who take online bookings at that branch (same list as the public booking page). */
+    private function assertBookablePractitioner(int $practitionerId, int $branchId): void
+    {
+        if (! app(OnlineBookingService::class)->practitioners($branchId)->contains('id', $practitionerId)) {
+            throw new DomainRuleViolation('This practitioner does not take online bookings at this branch.', 'practitioner_not_bookable');
+        }
     }
 
     private function canCancel(Appointment $appointment): bool

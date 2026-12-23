@@ -10,6 +10,7 @@ use App\Models\Message;
 use App\Models\MessageTemplate;
 use App\Models\Tenant;
 use App\Services\Payments\RazorpayGateway;
+use App\Services\Subscriptions\SubscriptionService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Throwable;
@@ -27,6 +28,7 @@ class PaymentReminderService
         private readonly MessageComposer $composer,
         private readonly Messenger $messenger,
         private readonly RazorpayGateway $razorpay,
+        private readonly SubscriptionService $subscriptions,
     ) {}
 
     /** Posted invoices with money still owed. */
@@ -94,9 +96,12 @@ class PaymentReminderService
     public function sendScheduled(Tenant $tenant): int
     {
         $config = (array) $tenant->setting('payment_reminders', []);
-        if (! ($config['enabled'] ?? false)) {
+        $entitlements = $this->subscriptions->entitlements($tenant);
+        // Settings survive a downgrade; automatic sending stops with the plan's messaging.
+        if (! ($config['enabled'] ?? false) || ! $entitlements->allows('messaging')) {
             return 0;
         }
+        $config['include_payment_link'] = ($config['include_payment_link'] ?? false) && $entitlements->allows('payment_links');
 
         $channel = MessageChannel::tryFrom($config['channel'] ?? 'email') ?? MessageChannel::Email;
         if (! $this->messenger->canDeliver($tenant, $channel)) {

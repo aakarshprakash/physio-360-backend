@@ -384,7 +384,10 @@ class SubscriptionCheckout
         $payment = $event['payload']['payment']['entity'] ?? [];
         $order = $linkId ? SubscriptionOrder::query()->withoutGlobalScope(TenantScope::class)->where('gateway_link_id', $linkId)->first() : null;
 
-        if ($order && $order->status !== 'paid' && ! empty($payment['id']) && (int) ($payment['amount'] ?? 0) >= $order->amount_minor) {
+        if ($order && $order->status !== 'paid' && ! empty($payment['id'])
+            && ($payment['status'] ?? null) === 'captured'
+            && strtoupper((string) ($payment['currency'] ?? '')) === $order->currency_code
+            && (int) ($payment['amount'] ?? 0) >= $order->amount_minor) {
             $this->activatePaid($order, $payment['id']);
         }
 

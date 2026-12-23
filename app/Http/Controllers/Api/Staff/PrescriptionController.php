@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Audit\AuditLogger;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\PrescriptionResource;
 use App\Models\Assessment;
@@ -92,6 +93,7 @@ class PrescriptionController extends Controller
     public function show(Prescription $prescription): PrescriptionResource
     {
         Gate::authorize('viewClinical', $prescription->patient);
+        app(AuditLogger::class)->viewed($prescription);
 
         return new PrescriptionResource($prescription->load(self::RELATIONS));
     }
@@ -110,6 +112,7 @@ class PrescriptionController extends Controller
     public function pdf(Request $request, Prescription $prescription, PdfRenderer $pdf): Response
     {
         Gate::authorize('viewClinical', $prescription->patient);
+        app(AuditLogger::class)->viewed($prescription);
         $prescription->load(['patient', 'practitioner', 'branch', 'tenant']);
         $locale = PdfRenderer::locale($request->input('lang'));
 

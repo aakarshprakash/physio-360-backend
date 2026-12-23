@@ -149,7 +149,8 @@ it('enforces a required password change on the server, not only on the screen', 
 });
 
 it('limits password guessing per account even when the address keeps changing', function () {
-    $statuses = collect(range(1, 101))->map(fn (int $i) => freshBrowser()->withHeader('X-Forwarded-For', "10.1.0.{$i}")
+    config(['app.proxy_secret' => 'shared-secret']);
+    $statuses = collect(range(1, 101))->map(fn (int $i) => freshBrowser()->withHeaders(['X-Forwarded-For' => "10.1.0.{$i}", 'X-Proxy-Secret' => 'shared-secret'])
         ->postJson('/api/auth/login', ['email' => $this->owner->email, 'password' => 'wrong'])->status());
 
     expect($statuses->take(100)->unique()->all())->toBe([422])->and($statuses->last())->toBe(429);
@@ -161,6 +162,14 @@ it('ignores a forwarded address that did not come through our own proxy', functi
 
     freshBrowser()->withHeaders(['X-Forwarded-For' => '203.0.113.9'])->getJson('/api/_ip')->assertJsonPath('ip', '127.0.0.1');
     freshBrowser()->withHeaders(['X-Forwarded-For' => '203.0.113.9', 'X-Proxy-Secret' => 'shared-secret'])->getJson('/api/_ip')->assertJsonPath('ip', '203.0.113.9');
+});
+
+it('never trusts a forwarded address when no proxy secret is configured', function () {
+    config(['app.proxy_secret' => '']);
+    Route::get('/api/_ip', fn () => response()->json(['ip' => request()->ip()]));
+
+    freshBrowser()->withHeaders(['X-Forwarded-For' => '203.0.113.9'])->getJson('/api/_ip')->assertJsonPath('ip', '127.0.0.1');
+    freshBrowser()->withHeaders(['X-Forwarded-For' => '203.0.113.9', 'X-Proxy-Secret' => ''])->getJson('/api/_ip')->assertJsonPath('ip', '127.0.0.1');
 });
 
 it('caps how many messages a trial clinic can send in a day', function () {
@@ -189,6 +198,20 @@ it('reports, instead of losing, a payment that arrives for a void invoice', func
     freshBrowser()->postJson("/api/webhooks/razorpay/{$this->tenant->slug}", $event, ['X-Razorpay-Signature' => hash_hmac('sha256', json_encode($event), 'whsec')])->assertStatus(202);
 
     Exceptions::assertReported(fn (RuntimeException $e) => str_contains($e->getMessage(), 'pay_77'));
+});
+
+it('does not let staff adjust a package of a patient in a branch they cannot see', function () {
+    ['patient' => $hidden, 'desk' => $desk] = otherBranchPatient($this);
+    inTenant($this->tenant, fn () => $desk->givePermissionTo('billing.void'));
+    $packageOf = fn (Patient $p) => inTenant($this->tenant, function () use ($p) {
+        postedInvoice($this, $p, packageItem($this->tenant));
+
+        return PatientPackage::query()->where('patient_id', $p->id)->firstOrFail();
+    });
+    $adjust = fn (PatientPackage $package) => actingAsStaff($desk)->postJson("/api/packages/{$package->id}/adjust", ['sessions' => 1, 'note' => 'Goodwill']);
+
+    $adjust($packageOf($hidden))->assertForbidden();
+    expect($adjust($packageOf(patient($this->tenant)))->status())->not->toBe(403); // a patient of their own branch
 });
 
 it('does not bring a cancelled package back to life through an adjustment', function () {
@@ -343,4 +366,18 @@ it('erases what a patient typed into feedback and exercise logs', function () {
     inTenant($this->tenant, fn () => expect(Feedback::query()->firstOrFail()->comment)->toBeNull()
         ->and(ExerciseLog::query()->firstOrFail()->notes)->toBeNull()
         ->and(Invoice::query()->firstOrFail()->notes)->toBeNull());
+});
+
+it('allows other sites only the public endpoints and the sign-up check, never with credentials', function () {
+    $origin = ['Origin' => 'https://www.physio-site.example'];
+
+    $this->getJson('/api/auth/signup', $origin)->assertOk()
+        ->assertHeader('Access-Control-Allow-Origin', '*')
+        ->assertHeaderMissing('Access-Control-Allow-Credentials');
+
+    $this->withHeaders($origin + ['Access-Control-Request-Method' => 'POST'])
+        ->options('/api/public/clinics/demo/enquiries')
+        ->assertHeader('Access-Control-Allow-Origin', '*');
+
+    $this->getJson('/api/auth/me', $origin)->assertHeaderMissing('Access-Control-Allow-Origin');
 });

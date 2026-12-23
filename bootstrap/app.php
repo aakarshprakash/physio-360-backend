@@ -1,5 +1,6 @@
 <?php
 
+use App\Auth\TrustedDevice;
 use App\Exceptions\DomainRuleViolation;
 use App\Exceptions\ImmutableRecord;
 use App\Http\Middleware\EnforceAbsoluteSessionTimeout;
@@ -15,7 +16,9 @@ use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Exceptions\InvalidSignatureException;
 use Illuminate\Routing\Middleware\SubstituteBindings;
+use Illuminate\Support\Facades\URL;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -31,6 +34,7 @@ return Application::configure(basePath: dirname(__DIR__))
         // cannot rely on our cookies). They are rate-limited, honeypotted and session-less.
         $middleware->validateCsrfTokens(except: ['api/public/*']);
         $middleware->trustProxies(at: '*');
+        $middleware->encryptCookies(except: [TrustedDevice::COOKIE]); // encrypted by TrustedDevice itself, also on bearer-token requests
         $middleware->prepend(TrustOwnProxyOnly::class);
         $middleware->append(SecurityHeaders::class);
         $middleware->api(append: [EnforceAbsoluteSessionTimeout::class]);
@@ -67,6 +71,16 @@ return Application::configure(basePath: dirname(__DIR__))
             'message' => 'Not available.',
             'code' => 'no_tenant',
         ], 403));
+
+        // A bill or receipt link the clinic sent has run out: tell the patient what to do (other bad signatures stay a plain 403).
+        $exceptions->render(function (InvalidSignatureException $e, Request $request) {
+            if ($request->routeIs('public.invoices.pdf', 'public.receipts.pdf')
+                && URL::hasCorrectSignature($request, absolute: false) && ! URL::signatureHasNotExpired($request)) {
+                return response()->json(['message' => 'This link has expired. Ask your clinic for a new one.', 'code' => 'link_expired'], 403);
+            }
+
+            return null;
+        });
 
         // Database-trigger rejections (SIGNAL SQLSTATE '45000').
         $exceptions->render(function (QueryException $e) {

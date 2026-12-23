@@ -114,6 +114,20 @@ it('books instantly when the clinic allows it, and refuses taken or disabled slo
     freshBrowser()->postJson("/api/public/clinics/{$this->slug}/booking", bookingPayload($this, $start))->assertUnprocessable()->assertJsonPath('code', 'booking_disabled');
 });
 
+it('never attaches an instant online booking to an existing patient record', function () {
+    setClinicSettings($this->tenant, ['online_booking' => ['mode' => 'instant']]);
+    $existing = patient($this->tenant, ['first_name' => 'Lakshmi', 'last_name' => 'Menon', 'phone' => '+919847022222']);
+
+    freshBrowser()->postJson("/api/public/clinics/{$this->slug}/booking", bookingPayload($this, firstSlot($this)))
+        ->assertCreated()->assertJsonPath('data.status', 'pending'); // the front desk confirms who it is
+
+    inTenant($this->tenant, function () use ($existing) {
+        expect(Appointment::query()->where('patient_id', $existing->id)->exists())->toBeFalse()
+            ->and(OnlineBooking::query()->value('patient_id'))->toBeNull()
+            ->and(Patient::query()->count())->toBe(1);
+    });
+});
+
 it('hides non-bookable services and practitioners and rejects bots', function () {
     inTenant($this->tenant, fn () => $this->service->forceFill(['online_bookable' => false])->save());
     $page = freshBrowser()->getJson("/api/public/clinics/{$this->slug}/booking")->json('data');

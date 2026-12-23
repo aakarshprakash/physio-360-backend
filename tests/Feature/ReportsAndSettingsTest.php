@@ -145,3 +145,29 @@ it('replaces working hours and rejects overlaps', function () {
     actingAsStaff($this->owner)->putJson("/api/staff/{$this->therapist->id}/working-hours", ['hours' => [...$hours, ['branch_id' => $this->branch->id, 'weekday' => 1, 'start_time' => '11:00', 'end_time' => '13:00']]])
         ->assertUnprocessable()->assertJsonPath('code', 'invalid_hours');
 });
+
+it('works a past day out again when a late change lands on it', function () {
+    $day = now('Asia/Kolkata')->subDays(5)->startOfDay()->toImmutable();
+    $date = $day->toDateString();
+    $this->travelTo($day->setTime(9, 0));
+    $appointment = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $this->therapist, $day->setTime(11, 0), ['allowOutsideHours' => true, 'serviceId' => $this->service->id])));
+    $this->travelBack();
+
+    $totals = fn () => actingAsStaff($this->owner)->getJson("/api/reports/summary?from={$date}&to={$date}")->assertOk()->json('data.totals');
+    expect($totals())->toMatchArray(['appointments_no_show' => 0, 'invoiced_minor' => 0, 'collected_minor' => 0])
+        ->and(inTenant($this->tenant, fn () => DailySummary::query()->where('date', $date)->exists()))->toBeTrue();
+
+    // A late no-show, a bill posted with that issue date, and a payment entered afterwards for that day.
+    inTenant($this->tenant, fn () => app(BookingService::class)->transition($appointment, AppointmentStatus::NoShow));
+    $invoiceId = actingAsStaff($this->owner)->postJson('/api/invoices', [
+        'patient_id' => $this->patient->id, 'branch_id' => $this->branch->id, 'items' => [['service_id' => $this->service->id]],
+    ])->assertCreated()->json('data.id');
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$invoiceId}/post", ['issue_date' => $date])->assertOk();
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$invoiceId}/payments", ['amount_minor' => 20000, 'method' => 'cash', 'received_at' => $date])->assertCreated();
+
+    expect($totals())->toMatchArray(['appointments_no_show' => 1, 'invoiced_minor' => 80000, 'collected_minor' => 20000]);
+
+    // A credit note on that older bill.
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$invoiceId}/credit-notes", ['amount_minor' => 10000, 'reason' => 'Goodwill'])->assertOk();
+    expect($totals()['invoiced_minor'])->toBe(70000);
+});

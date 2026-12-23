@@ -110,7 +110,12 @@ class SubscriptionController extends Controller
             'method' => ['required', Rule::in(SubscriptionOrder::METHODS)],
             'reference' => ['nullable', 'string', 'max:100'],
             'note' => ['nullable', 'string', 'max:500'],
-            'return_url' => ['nullable', 'url:https,http', 'max:500'],
+            // Only back to our own app: the payment page must not redirect clinics to someone else's site.
+            'return_url' => ['nullable', 'url:https,http', 'max:500', function ($attribute, $value, $fail) {
+                if (strcasecmp((string) parse_url($value, PHP_URL_HOST), (string) parse_url(config('app.frontend_url'), PHP_URL_HOST)) !== 0) {
+                    $fail('The return address must be on this app.');
+                }
+            }],
         ]);
 
         $order = $this->checkout->place(

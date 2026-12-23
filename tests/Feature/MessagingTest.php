@@ -5,6 +5,9 @@ use App\Enums\Role;
 use App\Jobs\SendMessage;
 use App\Models\Invoice;
 use App\Models\Message;
+use App\Models\SubscriptionPlan;
+use App\Services\Scheduling\BookingService;
+use App\Services\Subscriptions\SubscriptionService;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -148,4 +151,33 @@ it('sends automatic reminders on the configured days after the due date', functi
 it('keeps messaging to roles that may contact patients', function () {
     actingAsStaff(staff($this->tenant, Role::Therapist))->getJson('/api/messages')->assertForbidden();
     actingAsStaff($this->desk)->getJson('/api/messages')->assertOk()->assertJsonPath('channels.email', true)->assertJsonPath('channels.whatsapp', false);
+});
+
+it('stops automatic payment reminders when the plan no longer includes messaging', function () {
+    postedInvoiceFor($this, 7);
+    Mail::fake();
+    actingAsStaff($this->owner)->putJson('/api/settings/clinic', ['settings' => ['payment_reminders' => [
+        'enabled' => true, 'channel' => 'email', 'days_after_due' => [7], 'include_payment_link' => false,
+    ]]])->assertOk();
+
+    app(SubscriptionService::class)->assign($this->tenant, SubscriptionPlan::query()->where('code', 'free')->firstOrFail(), null);
+
+    $this->artisan('invoices:send-payment-reminders --force')->expectsOutputToContain('Sent 0 payment reminder(s).')->assertSuccessful();
+    expect(inTenant($this->tenant, fn () => Message::query()->count()))->toBe(0);
+});
+
+it('sends a WhatsApp too when staff cancel a visit and the clinic has a gateway', function () {
+    Mail::fake();
+    Http::fake(['api.twilio.com/*' => Http::response(['sid' => 'SM9', 'status' => 'queued'], 201)]);
+    connectTwilio($this);
+    $therapist = staff($this->tenant, Role::Therapist);
+    $appointment = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $therapist, nextWorkday('10:00'), ['allowOutsideHours' => true])));
+
+    actingAsStaff($this->owner)->postJson("/api/appointments/{$appointment->id}/status", ['status' => 'cancelled', 'reason' => 'Therapist unwell'])->assertOk();
+
+    $sent = inTenant($this->tenant, fn () => Message::query()->where('appointment_id', $appointment->id)->get());
+    expect($sent)->toHaveCount(1)
+        ->and($sent[0]->channel->value)->toBe('whatsapp')
+        ->and($sent[0]->purpose)->toBe('appointment_reminder')
+        ->and($sent[0]->body)->toContain('has been cancelled');
 });

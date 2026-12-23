@@ -31,6 +31,7 @@ class AppointmentRequest extends FormRequest
             'home_visit_address' => ['nullable', 'required_if:type,home_visit', 'string', 'max:500'],
             'notes' => ['nullable', 'string', 'max:2000'],
             'allow_outside_hours' => ['sometimes', 'boolean'],
+            'allow_holiday' => ['sometimes', 'boolean'],
 
             'recurrence' => ['sometimes', 'nullable', 'array'],
             'recurrence.weekdays' => ['required_with:recurrence', 'array', 'min:1', 'max:7'],

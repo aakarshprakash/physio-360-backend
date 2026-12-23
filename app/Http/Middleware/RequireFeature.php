@@ -17,9 +17,18 @@ class RequireFeature
 {
     public function __construct(private readonly TenantContext $context, private readonly SubscriptionService $subscriptions) {}
 
-    public function handle(Request $request, Closure $next, string $feature): Response
+    /**
+     * $option "full": the "basic" level of a feature is not enough ("feature:exercise_library,full").
+     * $option "leaving": a read-only clinic, or one waiting to close, is let through anyway, so it can take its data with it.
+     */
+    public function handle(Request $request, Closure $next, string $feature, ?string $option = null): Response
     {
-        if ($this->subscriptions->entitlements($this->context->require())->allows($feature)) {
+        $tenant = $this->context->require();
+        $entitlements = $this->subscriptions->entitlements($tenant);
+        if ($option === 'full' ? $entitlements->level($feature) === 'full' : $entitlements->allows($feature)) {
+            return $next($request);
+        }
+        if ($option === 'leaving' && ($tenant->closure_requested_at !== null || $this->subscriptions->status($tenant)->isReadOnly())) {
             return $next($request);
         }
 

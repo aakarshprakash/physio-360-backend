@@ -210,3 +210,30 @@ it('rejects forged signature payloads', function () {
         'signer_name' => 'X', 'signer_relationship' => 'self',
     ])->assertUnprocessable()->assertJsonPath('code', 'invalid_signature');
 });
+
+it('lets the front desk handle identity, insurance, consent and other files but not clinical ones', function () {
+    Storage::fake('local');
+    $upload = fn ($user, string $category) => actingAsStaff($user)->post("/api/patients/{$this->patient->id}/documents", [
+        'file' => UploadedFile::fake()->create('file.pdf', 20, 'application/pdf'), 'category' => $category,
+    ], ['Accept' => 'application/json']);
+
+    $idCard = $upload($this->receptionist, 'identity')->assertCreated()->assertJsonPath('data.category', 'identity')->json('data.id');
+    $upload($this->receptionist, 'report')->assertForbidden();
+    $report = $upload($this->therapist, 'report')->assertCreated()->json('data.id');
+
+    // The receptionist sees and opens only the non-clinical file; the therapist sees both.
+    actingAsStaff($this->receptionist)->getJson("/api/patients/{$this->patient->id}/documents")->assertOk()
+        ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $idCard);
+    actingAsStaff($this->receptionist)->get("/api/documents/{$idCard}/download")->assertOk();
+    actingAsStaff($this->receptionist)->get("/api/documents/{$report}/download")->assertForbidden();
+    actingAsStaff($this->receptionist)->deleteJson("/api/documents/{$report}")->assertForbidden();
+    actingAsStaff($this->therapist)->getJson("/api/patients/{$this->patient->id}/documents")->assertOk()->assertJsonCount(2, 'data');
+
+    // Someone who may only view patients can still take a consent signature.
+    $accountant = staff($this->tenant, Role::Accountant);
+    $template = actingAsStaff($this->owner)->getJson("/api/patients/{$this->patient->id}/consents")->json('data.pending.0');
+    actingAsStaff($accountant)->getJson("/api/patients/{$this->patient->id}/documents")->assertOk()->assertJsonCount(1, 'data');
+    actingAsStaff($accountant)->postJson("/api/patients/{$this->patient->id}/consents", [
+        'consent_template_id' => $template['id'], 'signature' => signaturePng(), 'signer_name' => 'Test Patient', 'signer_relationship' => 'self',
+    ])->assertCreated();
+});

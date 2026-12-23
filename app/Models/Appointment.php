@@ -5,7 +5,9 @@ namespace App\Models;
 use App\Audit\Auditable;
 use App\Enums\AppointmentStatus;
 use App\Enums\AppointmentType;
+use App\Enums\LedgerEntryType;
 use App\Tenancy\BelongsToTenant;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -87,9 +89,31 @@ class Appointment extends Model
         return $this->belongsTo(AppointmentSeries::class, 'series_id');
     }
 
+    /** The package session this visit used, if it was paid for from a prepaid package. */
+    public function packageSession(): HasOne
+    {
+        return $this->hasOne(PackageLedgerEntry::class)->where('entry_type', LedgerEntryType::SessionDebit);
+    }
+
     public function feedback(): HasOne
     {
         return $this->hasOne(Feedback::class);
+    }
+
+    /**
+     * The status rules plus the date: a no-show can be undone (the patient turned up late) only on the
+     * visit's own day in the clinic's time.
+     *
+     * @return list<AppointmentStatus>
+     */
+    public function allowedTransitions(): array
+    {
+        if ($this->status === AppointmentStatus::NoShow
+            && $this->local_starts_at->format('Y-m-d') !== CarbonImmutable::now($this->timezone)->toDateString()) {
+            return [];
+        }
+
+        return $this->status->allowedTransitions();
     }
 
     public function durationMinutes(): int

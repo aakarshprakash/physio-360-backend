@@ -119,21 +119,40 @@ it('pays online through SYSNAC\'s Razorpay account', function () {
     $this->getJson('/api/subscription')->assertJsonPath('data.current.plan_name', 'Platinum')->assertJsonPath('data.orders.0.status', 'paid');
 });
 
+it('only sends clinics back to this app after paying', function () {
+    config(['services.sysnac_razorpay' => ['key_id' => 'rzp_test', 'key_secret' => 'secret', 'webhook_secret' => 'whsec']]);
+    Http::fake(['api.razorpay.com/v1/payment_links' => Http::response(['id' => 'plink_3', 'short_url' => 'https://rzp.io/i/y', 'status' => 'created'])]);
+    signup();
+
+    $this->postJson('/api/subscription/orders', ['plan_id' => $this->platinum->id, 'method' => 'online', 'return_url' => 'https://evil.example/phish'])
+        ->assertUnprocessable()->assertJsonValidationErrors('return_url');
+    Http::assertNothingSent();
+});
+
 it('settles an online order from a signed webhook', function () {
     config(['services.sysnac_razorpay' => ['key_id' => 'rzp_test', 'key_secret' => 'secret', 'webhook_secret' => 'whsec']]);
     Http::fake(['api.razorpay.com/v1/payment_links' => Http::response(['id' => 'plink_2', 'short_url' => 'https://rzp.io/i/x'])]);
     signup();
     $this->postJson('/api/subscription/orders', ['plan_id' => $this->platinum->id, 'method' => 'online'])->assertCreated();
 
-    $body = json_encode(['event' => 'payment_link.paid', 'payload' => [
-        'payment_link' => ['entity' => ['id' => 'plink_2']],
-        'payment' => ['entity' => ['id' => 'pay_77', 'amount' => 500_000]],
-    ]]);
-    $this->call('POST', '/api/webhooks/sysnac-razorpay', [], [], [], [
-        'CONTENT_TYPE' => 'application/json', 'HTTP_X_RAZORPAY_SIGNATURE' => hash_hmac('sha256', $body, 'whsec'),
-    ], $body)->assertOk();
+    $deliver = function (array $payment) {
+        $body = json_encode(['event' => 'payment_link.paid', 'payload' => [
+            'payment_link' => ['entity' => ['id' => 'plink_2']],
+            'payment' => ['entity' => $payment],
+        ]]);
+        $this->call('POST', '/api/webhooks/sysnac-razorpay', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_RAZORPAY_SIGNATURE' => hash_hmac('sha256', $body, 'whsec'),
+        ], $body)->assertOk();
+    };
+    $status = fn () => SubscriptionOrder::query()->withoutGlobalScope(TenantScope::class)->where('gateway_link_id', 'plink_2')->value('status');
 
-    expect(SubscriptionOrder::query()->withoutGlobalScope(TenantScope::class)->where('gateway_link_id', 'plink_2')->value('status'))->toBe('paid');
+    // Only a captured payment in the order's currency settles it.
+    $deliver(['id' => 'pay_76', 'amount' => 500_000, 'currency' => 'USD', 'status' => 'captured']);
+    $deliver(['id' => 'pay_75', 'amount' => 500_000, 'currency' => 'INR', 'status' => 'failed']);
+    expect($status())->toBe('pending');
+
+    $deliver(['id' => 'pay_77', 'amount' => 500_000, 'currency' => 'INR', 'status' => 'captured']);
+    expect($status())->toBe('paid');
 });
 
 function useUpiGateway(): void

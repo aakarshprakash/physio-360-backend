@@ -29,9 +29,11 @@ enum AppointmentStatus: string
         return match ($this) {
             self::Scheduled => [self::Confirmed, self::CheckedIn, self::Cancelled, self::NoShow],
             self::Confirmed => [self::CheckedIn, self::Cancelled, self::NoShow],
-            self::CheckedIn => [self::InProgress, self::Completed],
+            self::CheckedIn => [self::InProgress, self::Completed, self::Cancelled],
             self::InProgress => [self::Completed],
-            self::Completed, self::Cancelled, self::NoShow => [],
+            // Undoing a no-show is allowed on the visit's own day only (Appointment::allowedTransitions()).
+            self::NoShow => [self::Scheduled, self::CheckedIn],
+            self::Completed, self::Cancelled => [],
         };
     }
 

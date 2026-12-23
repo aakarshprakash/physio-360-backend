@@ -245,7 +245,7 @@ it('lists uninvoiced completed appointments for the front desk', function () {
         actingAsStaff($this->owner)->postJson("/api/appointments/{$appointment->id}/status", ['status' => $status]);
     }
 
-    actingAsStaff($this->owner)->getJson('/api/billing/uninvoiced-appointments')->assertOk()->assertJsonPath('data.0.id', $appointment->id);
+    actingAsStaff($this->owner)->getJson('/api/billing/uninvoiced-appointments')->assertOk()->assertJsonPath('data.0.id', $appointment->id)->assertJsonPath('meta.days', 60);
     actingAsStaff($this->owner)->postJson("/api/appointments/{$appointment->id}/invoice")->assertCreated();
     actingAsStaff($this->owner)->getJson('/api/billing/uninvoiced-appointments')->assertJsonCount(0, 'data');
 });
@@ -267,4 +267,61 @@ it('validates service references belong to the clinic', function () {
     $foreign = inTenant($other, fn () => Service::query()->firstOrFail());
 
     draft([['service_id' => $foreign->id]])->assertUnprocessable()->assertJsonValidationErrors('items.0.service_id');
+});
+
+it('does not invoice a visit that was paid with a package session', function () {
+    $therapist = staff($this->tenant, Role::Therapist);
+    $plan = inTenant($this->tenant, fn () => PackagePlan::query()->where('service_id', $this->service->id)->firstOrFail());
+    $package = draft([['package_plan_id' => $plan->id]])->json('data.id');
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$package}/post")->assertOk();
+
+    $visit = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $therapist, nextWorkday(), ['serviceId' => $this->service->id])));
+    foreach (['checked_in', 'completed'] as $status) {
+        actingAsStaff($this->owner)->postJson("/api/appointments/{$visit->id}/status", ['status' => $status])->assertOk();
+    }
+
+    actingAsStaff($this->owner)->getJson("/api/appointments/{$visit->id}")->assertJsonPath('data.covered_by_package', true);
+    actingAsStaff($this->owner)->postJson("/api/appointments/{$visit->id}/invoice")->assertUnprocessable()->assertJsonPath('code', 'covered_by_package');
+    draft([['service_id' => $this->service->id, 'appointment_id' => $visit->id]])->assertUnprocessable()->assertJsonPath('code', 'covered_by_package');
+    expect(inTenant($this->tenant, fn () => Invoice::query()->count()))->toBe(1);
+});
+
+it('refuses a second invoice line for an already invoiced visit', function () {
+    $therapist = staff($this->tenant, Role::Therapist);
+    $visit = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $therapist, nextWorkday(), ['serviceId' => $this->service->id])));
+
+    draft([['service_id' => $this->service->id, 'appointment_id' => $visit->id]])->assertCreated();
+    draft([['service_id' => $this->service->id, 'appointment_id' => $visit->id]])->assertUnprocessable()->assertJsonPath('code', 'already_invoiced');
+});
+
+it('does not also take a package session for a visit that is already invoiced', function () {
+    $therapist = staff($this->tenant, Role::Therapist);
+    $plan = inTenant($this->tenant, fn () => PackagePlan::query()->where('service_id', $this->service->id)->firstOrFail());
+    actingAsStaff($this->owner)->postJson('/api/invoices/'.draft([['package_plan_id' => $plan->id]])->json('data.id').'/post')->assertOk();
+
+    $visit = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $therapist, nextWorkday(), ['serviceId' => $this->service->id])));
+    draft([['service_id' => $this->service->id, 'appointment_id' => $visit->id]])->assertCreated();
+    foreach (['checked_in', 'completed'] as $status) {
+        actingAsStaff($this->owner)->postJson("/api/appointments/{$visit->id}/status", ['status' => $status])->assertOk();
+    }
+
+    actingAsStaff($this->owner)->getJson("/api/appointments/{$visit->id}")->assertJsonPath('data.covered_by_package', false);
+    actingAsStaff($this->owner)->getJson("/api/patients/{$this->patient->id}/packages")->assertJsonPath('data.0.sessions_remaining', $plan->sessions_count);
+});
+
+it('hands out the open payment link again instead of creating a second one', function () {
+    $this->tenant->forceFill(['gateway_credentials' => ['razorpay' => ['key_id' => 'rzp_test_x', 'key_secret' => 'sk', 'webhook_secret' => 'whsec']]])->save();
+    Http::fake(['api.razorpay.com/*' => Http::sequence()
+        ->push(['id' => 'plink_1', 'short_url' => 'https://rzp.io/i/one', 'status' => 'created'])
+        ->push(['id' => 'plink_2', 'short_url' => 'https://rzp.io/i/two', 'status' => 'created'])]);
+    $id = draft([['service_id' => $this->service->id]])->json('data.id');
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$id}/post");
+
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$id}/payment-link")->assertCreated()->assertJsonPath('data.url', 'https://rzp.io/i/one');
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$id}/payment-link")->assertCreated()->assertJsonPath('data.url', 'https://rzp.io/i/one');
+    Http::assertSentCount(1);
+
+    // A different balance needs a new link.
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$id}/payments", ['amount_minor' => 10000, 'method' => 'cash'])->assertCreated();
+    actingAsStaff($this->owner)->postJson("/api/invoices/{$id}/payment-link")->assertCreated()->assertJsonPath('data.url', 'https://rzp.io/i/two');
 });

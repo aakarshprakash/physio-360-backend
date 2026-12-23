@@ -56,6 +56,7 @@ class ReportController extends Controller
             ->where('starts_at', '<', $now->startOfDay()->addDay()->utc())
             ->whereNotIn('status', ['cancelled'])
             ->with(['patient', 'practitioner', 'service', 'room'])
+            ->withExists('packageSession as covered_by_package')
             ->orderBy('starts_at')
             ->limit(12)
             ->get();
@@ -213,8 +214,8 @@ class ReportController extends Controller
             'event' => ['nullable', 'string', 'max:48'],
         ]);
 
-        // "Basic" audit logs (Growth) cover the last 30 days; "advanced" (Pro) the whole history.
-        $basic = app(SubscriptionService::class)->entitlements($this->tenant())->level('audit_logs') === 'basic';
+        // "Advanced" audit logs (Pro) cover the whole history; every other plan sees the last 30 days.
+        $basic = app(SubscriptionService::class)->entitlements($this->tenant())->level('audit_logs') !== 'advanced';
 
         return AuditLogResource::collection(
             AuditLog::query()

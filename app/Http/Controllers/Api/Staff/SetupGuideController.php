@@ -9,6 +9,7 @@ use App\Models\Patient;
 use App\Models\Service;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Scheduling\OnlineBookingService;
 use App\Tenancy\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -69,7 +70,8 @@ class SetupGuideController extends Controller
             // The starter price list is created with the clinic; an edit afterwards means the owner has reviewed it.
             'services' => Service::query()->whereColumn('updated_at', '>', 'created_at')->exists(),
             'team' => User::query()->where('is_active', true)->count() > 1,
-            'booking' => (bool) $tenant->setting('online_booking.enabled', false),
+            // Same default as the booking page itself: on until the clinic turns it off.
+            'booking' => app(OnlineBookingService::class)->settings($tenant)['enabled'],
             'patient' => Patient::query()->exists(),
             'appointment' => Appointment::query()->exists(),
             'invoice' => Invoice::query()->exists(),

@@ -8,7 +8,7 @@ use Carbon\CarbonImmutable;
 /**
  * The clinic's working calendar: weekly off days and declared holidays
  * (tenant settings "weekly_off_days" and "holidays"). Used for leave day
- * counts, the attendance register and payroll proration.
+ * counts, the attendance register and payroll proration, and (isBookable) for booking.
  */
 class WorkCalendar
 {
@@ -42,6 +42,18 @@ class WorkCalendar
     public function isWorkingDay(CarbonImmutable $date): bool
     {
         return ! $this->isWeeklyOff($date) && $this->holidayName($date) === null;
+    }
+
+    /**
+     * Whether bookings are open that day: never on a declared holiday, and not on a weekly off day once the clinic
+     * has saved its own. The built-in Sunday default only shapes HR counts, so clinics open on Sundays keep their slots.
+     */
+    public function isBookable(CarbonImmutable $date): bool
+    {
+        $saved = $this->context->require()->setting('weekly_off_days');
+
+        return $this->holidayName($date) === null
+            && ($saved === null || ! in_array($date->dayOfWeek, array_map('intval', (array) $saved), true));
     }
 
     /** Working days in [from, to], both inclusive local dates. */

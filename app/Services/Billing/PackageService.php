@@ -2,11 +2,13 @@
 
 namespace App\Services\Billing;
 
+use App\Enums\InvoiceStatus;
 use App\Enums\LedgerEntryType;
 use App\Enums\PackageStatus;
 use App\Exceptions\DomainRuleViolation;
 use App\Models\Appointment;
 use App\Models\Invoice;
+use App\Models\InvoiceItem;
 use App\Models\PackageLedgerEntry;
 use App\Models\PatientPackage;
 use Carbon\CarbonImmutable;
@@ -58,7 +60,12 @@ class PackageService
             ->where('entry_type', LedgerEntryType::SessionDebit)
             ->exists();
 
-        if ($alreadyDebited) {
+        // A visit is billed once: one already on a live invoice uses no package session. The caller holds the appointment lock.
+        $invoiced = InvoiceItem::query()->where('appointment_id', $appointment->id)
+            ->whereHas('invoice', fn ($q) => $q->where('status', '!=', InvoiceStatus::Void))
+            ->exists();
+
+        if ($alreadyDebited || $invoiced) {
             return null;
         }
 

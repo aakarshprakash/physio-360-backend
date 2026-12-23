@@ -1,10 +1,12 @@
 <?php
 
+use App\Auth\DummyHash;
 use App\Models\AuditLog;
 use App\Models\PlatformAdmin;
 use Illuminate\Routing\Middleware\ThrottleRequests;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Testing\TestResponse;
 use PragmaRX\Google2FA\Google2FA;
 
@@ -38,19 +40,34 @@ function enrolled(): string
     return $secret;
 }
 
-it('makes an operator set up an authenticator app at their first sign-in', function () {
-    $setup = consolePassword()->assertOk()->assertJsonPath('data.two_factor', 'setup');
-    $secret = $setup->json('data.secret');
-    expect($setup->json('data.qr'))->toStartWith('data:image/svg+xml;base64,')
-        ->and($this->admin->fresh()->two_factor_secret)->toBeNull(); // not saved until a code proves the app works
+it('never hands out an authenticator secret at sign-in', function () {
+    $response = consolePassword()->assertUnprocessable()
+        ->assertJsonValidationErrors(['email' => 'Two-factor authentication is not set up for this account. Ask an operator to run platform:reset-2fa.']);
+    expect($response->json())->not->toHaveKeys(['data', 'data.secret', 'data.qr'])
+        ->and($response->getContent())->not->toContain('otpauth');
+
+    consoleCode('123456')->assertUnprocessable()->assertJsonPath('code', 'two_factor_expired'); // nothing pending
     $this->getJson('/api/platform/auth/me')->assertUnauthorized();
+});
 
-    consoleCode(authenticatorCode($secret))->assertOk()->assertJsonPath('data.email', 'ops@sysnac.test');
-    $this->getJson('/api/platform/auth/me')->assertOk();
+it('enrols the authenticator app on the server when an operator is created', function () {
+    expect(Artisan::call('platform:create-admin', ['email' => 'new@sysnac.test', 'name' => 'New', '--password' => 'Secret123']))->toBe(0);
+    preg_match('/secret=([A-Z2-7]+)/', Artisan::output(), $m);
+    $secret = $m[1] ?? null;
+    $admin = PlatformAdmin::query()->where('email', 'new@sysnac.test')->firstOrFail();
 
-    expect($this->admin->fresh()->two_factor_secret)->toBe($secret)
-        ->and(DB::table('platform_admins')->where('id', $this->admin->id)->value('two_factor_secret'))->not->toContain($secret)
-        ->and(AuditLog::query()->pluck('event'))->toContain('platform_2fa_enabled', 'platform_login');
+    expect($secret)->not->toBeNull()
+        ->and($admin->two_factor_secret)->toBe($secret)
+        ->and(DB::table('platform_admins')->where('id', $admin->id)->value('two_factor_secret'))->not->toContain($secret)
+        ->and(AuditLog::query()->pluck('event'))->toContain('platform_2fa_enabled');
+
+    $this->postJson('/api/platform/auth/login', ['email' => 'new@sysnac.test', 'password' => 'Secret123'])
+        ->assertOk()->assertExactJson(['data' => ['two_factor' => 'required']]);
+    consoleCode(authenticatorCode($secret))->assertOk()->assertJsonPath('data.email', 'new@sysnac.test');
+
+    // Resetting the password keeps the enrolled app.
+    Artisan::call('platform:create-admin', ['email' => 'new@sysnac.test', 'name' => 'New', '--password' => 'Secret456']);
+    expect(Artisan::output())->not->toContain('otpauth')->and($admin->fresh()->two_factor_secret)->toBe($secret);
 });
 
 it('does not sign in with the password alone', function () {
@@ -106,10 +123,22 @@ it('expires the password step after ten minutes', function () {
     consoleCode(authenticatorCode($secret))->assertUnprocessable()->assertJsonPath('code', 'two_factor_expired');
 });
 
-it('lets the server administrator reset a lost phone', function () {
-    enrolled();
-    expect(Artisan::call('platform:reset-2fa', ['email' => 'OPS@sysnac.test']))->toBe(0)
-        ->and(Artisan::call('platform:reset-2fa', ['email' => 'nobody@sysnac.test']))->toBe(1);
+it('lets the server administrator replace a lost phone', function () {
+    $old = enrolled();
+    expect(Artisan::call('platform:reset-2fa', ['email' => 'OPS@sysnac.test']))->toBe(0);
+    preg_match('/secret=([A-Z2-7]+)/', Artisan::output(), $m);
+    expect(Artisan::call('platform:reset-2fa', ['email' => 'nobody@sysnac.test']))->toBe(1);
+    $new = $m[1];
+    expect($new)->not->toBe($old)->and($this->admin->fresh()->two_factor_secret)->toBe($new);
 
-    consolePassword()->assertOk()->assertJsonPath('data.two_factor', 'setup');
+    consolePassword()->assertOk()->assertExactJson(['data' => ['two_factor' => 'required']]);
+    consoleCode(authenticatorCode($old))->assertUnprocessable()->assertJsonValidationErrors('code');
+    consoleCode(authenticatorCode($new))->assertOk();
+});
+
+it('checks a password hash even for an unknown operator email, so timing does not reveal accounts', function () {
+    $dummy = DummyHash::value();
+    Hash::partialMock()->shouldReceive('check')->once()->with('Whatever1', $dummy)->andReturn(false);
+
+    $this->postJson('/api/platform/auth/login', ['email' => 'nobody@sysnac.test', 'password' => 'Whatever1'])->assertUnprocessable()->assertJsonValidationErrors('email');
 });

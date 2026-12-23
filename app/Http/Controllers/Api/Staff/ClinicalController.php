@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Staff;
 
+use App\Audit\AuditLogger;
 use App\Enums\AppointmentStatus;
 use App\Enums\NoteStatus;
 use App\Enums\TreatmentPlanStatus;
@@ -46,6 +47,7 @@ class ClinicalController extends Controller
     public function notes(Patient $patient): AnonymousResourceCollection
     {
         Gate::authorize('viewClinical', $patient);
+        app(AuditLogger::class)->viewed($patient);
 
         $page = ClinicalNote::query()->where('patient_id', $patient->id)
             ->with(['author:id,name', 'addenda.author:id,name', 'treatmentPlan:id,title,planned_sessions,duration_weeks,frequency_per_week'])
@@ -130,6 +132,7 @@ class ClinicalController extends Controller
     public function assessments(Patient $patient): AnonymousResourceCollection
     {
         Gate::authorize('viewClinical', $patient);
+        app(AuditLogger::class)->viewed($patient);
 
         return AssessmentResource::collection(
             Assessment::query()->where('patient_id', $patient->id)->with('practitioner:id,name')->latest('assessed_at')->get()

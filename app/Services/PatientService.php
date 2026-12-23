@@ -5,7 +5,9 @@ namespace App\Services;
 use App\Models\Patient;
 use App\Services\Sequences\SequenceAllocator;
 use App\Services\Subscriptions\SubscriptionService;
+use App\Support\BlindIndex;
 use App\Tenancy\TenantContext;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -13,6 +15,28 @@ use Illuminate\Support\Str;
 class PatientService
 {
     public function __construct(private readonly SequenceAllocator $sequences) {}
+
+    /**
+     * Patients anywhere in the clinic with this phone number or email (blind indexes, then an exact check).
+     *
+     * @return Collection<int, Patient>
+     */
+    public function possibleDuplicates(?string $phone, ?string $email): Collection
+    {
+        $phoneIndex = BlindIndex::phone($phone);
+        $emailIndex = BlindIndex::email($email);
+        if (! $phoneIndex && ! $emailIndex) {
+            return new Collection;
+        }
+
+        return Patient::query()
+            ->where(fn ($q) => $q->when($phoneIndex, fn ($q) => $q->orWhere('phone_index', $phoneIndex))
+                ->when($emailIndex, fn ($q) => $q->orWhere('email_index', $emailIndex)))
+            ->limit(20)->get()
+            ->filter(fn (Patient $p) => BlindIndex::phonesMatch($p->phone, $phone)
+                || ($emailIndex && BlindIndex::normalizeEmail($p->email) === BlindIndex::normalizeEmail($email)))
+            ->take(5)->values();
+    }
 
     public function create(array $data): Patient
     {
@@ -24,6 +48,19 @@ class PatientService
             $patient->save();
 
             return $patient->refresh();
+        });
+    }
+
+    /** Reactivating an inactive or discharged patient takes a place on the plan, like registering one. */
+    public function update(Patient $patient, array $data): Patient
+    {
+        return DB::transaction(function () use ($patient, $data) {
+            if (($data['status'] ?? null) === 'active' && $patient->status !== 'active') {
+                app(SubscriptionService::class)->assertRoomFor(app(TenantContext::class)->require(), 'patients');
+            }
+            $patient->update(self::withConsent($data, $patient));
+
+            return $patient;
         });
     }
 

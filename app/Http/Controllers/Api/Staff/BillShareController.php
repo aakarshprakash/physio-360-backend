@@ -11,6 +11,7 @@ use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\Tenant;
 use App\Services\Messaging\Messenger;
+use App\Services\Subscriptions\SubscriptionService;
 use App\Support\Money;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -21,6 +22,8 @@ use Illuminate\Validation\Rule;
 /**
  * Send a bill or receipt to the patient by WhatsApp, SMS or email, as a short
  * message with a signed download link that expires after LINK_DAYS.
+ * Every plan can prepare a WhatsApp/SMS message to send from the clinic's own
+ * phone; delivery by the system (email, Twilio) needs the messaging feature.
  *
  * @tags Staff · Billing
  */
@@ -28,7 +31,7 @@ class BillShareController extends Controller
 {
     public const LINK_DAYS = 30;
 
-    public function __construct(private readonly Messenger $messenger) {}
+    public function __construct(private readonly Messenger $messenger, private readonly SubscriptionService $subscriptions) {}
 
     public function invoice(Request $request, Invoice $invoice): JsonResponse
     {
@@ -84,6 +87,15 @@ class BillShareController extends Controller
 
     private function send(MessageChannel $channel, Invoice $invoice, string $subject, string $body, Request $request): JsonResponse
     {
+        $automated = $this->subscriptions->entitlements($invoice->tenant)->allows('messaging');
+        if (! $automated && $channel === MessageChannel::Email) {
+            return response()->json([
+                'message' => 'This feature is not included in your clinic\'s plan. Upgrade or add it under Settings → Subscription.',
+                'code' => 'feature_not_in_plan',
+                'feature' => 'messaging',
+            ], 403);
+        }
+
         $message = $this->messenger->send([
             'channel' => $channel,
             'purpose' => 'general',
@@ -93,7 +105,7 @@ class BillShareController extends Controller
             'subject' => $subject,
             'body' => $body,
             'sent_by' => $request->user()->id,
-        ]);
+        ], manualOnly: ! $automated);
 
         return (new MessageResource($message->load(['patient:id,first_name,last_name,mrn', 'invoice:id,number', 'sender:id,name'])))
             ->response()->setStatusCode(201);

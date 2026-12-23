@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use App\Auth\TrustedDevice;
 use App\Models\PersonalAccessToken;
 use App\Models\PlatformAdmin;
 use App\Reports\StaleSummaries;
@@ -59,15 +60,24 @@ class AppServiceProvider extends ServiceProvider
 
         // Credential endpoints: per account+IP and per IP, to slow both targeted and spray attacks, and per
         // account alone so that changing (or faking) the address does not buy unlimited guesses.
+        // A browser with a device cookie for this very account (TrustedDevice) skips the per-account limit,
+        // so an attacker elsewhere cannot lock the owner out by spending it.
         RateLimiter::for('login', function (Request $request) {
-            $email = strtolower((string) $request->string('email'));
+            $login = TrustedDevice::identifier($request);
 
             return array_filter([
-                Limit::perMinute(5)->by($email.'|'.$request->ip()),
+                Limit::perMinute(5)->by($login.'|'.$request->ip()),
                 Limit::perMinute(30)->by($request->ip()),
-                $email !== '' ? Limit::perHour(100)->by('account:'.$email) : null,
+                $login !== '' && ! TrustedDevice::trusts($request) ? Limit::perHour(100)->by('account:'.$login) : null,
             ]);
         });
+
+        // Patient password-reset codes: per number or address at the clinic, and per IP.
+        RateLimiter::for('portal-reset', fn (Request $request) => [
+            Limit::perHour(10)->by('reset:'.strtolower((string) $request->input('clinic')).':'.TrustedDevice::identifier($request)),
+            Limit::perMinute(10)->by($request->ip()),
+            Limit::perHour(60)->by($request->ip()),
+        ]);
 
         RateLimiter::for('signup', fn (Request $request) => [Limit::perMinute(3)->by($request->ip()), Limit::perDay(10)->by($request->ip())]);
 

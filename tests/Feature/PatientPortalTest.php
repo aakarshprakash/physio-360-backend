@@ -3,8 +3,10 @@
 use App\Enums\Role;
 use App\Models\Appointment;
 use App\Models\Exercise;
+use App\Models\SubscriptionPlan;
 use App\Services\Billing\InvoiceService;
 use App\Services\Scheduling\BookingService;
+use App\Services\Subscriptions\SubscriptionService;
 use Illuminate\Support\Facades\Storage;
 
 beforeEach(function () {
@@ -21,7 +23,9 @@ it('signs patients in with their clinic code', function () {
     $this->postJson('/api/patient/auth/login', ['clinic' => $this->tenant->slug, 'email' => 'ANIL@example.com', 'password' => 'Patient123'])
         ->assertOk()->assertJsonPath('data.patient.id', $this->patient->id)->assertJsonPath('data.clinic.currency.code', 'INR');
 
-    $this->getJson('/api/patient/me')->assertOk();
+    $clinic = $this->getJson('/api/patient/me')->assertOk()->json('data.clinic');
+    expect($clinic)->toHaveKeys(['name', 'timezone', 'currency', 'phone', 'online_payments_enabled'])
+        ->not->toHaveKeys(['settings', 'plan', 'status', 'messaging', 'tax_number']); // the clinic's internal setup stays staff-side
 });
 
 it('does not reveal whether a patient exists', function () {
@@ -157,4 +161,53 @@ it('lets patients self-report pain onto the clinical chart', function () {
     actingAsPatient($this->patient)->postJson('/api/patient/progress', ['pain_score' => 4])->assertCreated();
 
     actingAsStaff($this->therapist)->getJson("/api/patients/{$this->patient->id}/progress")->assertJsonPath('data.0.measure', 'NPRS (self-reported)');
+});
+
+it('keeps the clinic\'s internal fields out of the patient app', function () {
+    $day = nextWorkday('11:00', daysAhead: 2);
+    inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $this->therapist, $day, ['notes' => 'Front desk: owes for last visit'])));
+    $invoice = inTenant($this->tenant, function () {
+        $invoices = app(InvoiceService::class);
+        $draft = $invoices->createDraft(['patient_id' => $this->patient->id, 'branch_id' => $this->branch->id, 'notes' => 'Internal: chase insurer', 'items' => [['description' => 'Visit', 'unit_price_minor' => 50000]]], $this->owner->id);
+
+        return $invoices->post($draft, $this->owner->id);
+    });
+
+    $appointment = actingAsPatient($this->patient)->getJson('/api/patient/appointments')->assertOk()->json('data.upcoming.0');
+    expect($appointment)->toHaveKeys(['id', 'status', 'local_start', 'practitioner'])
+        ->not->toHaveKeys(['notes', 'cancellation_reason', 'home_visit_address', 'booked_via', 'covered_by_package']);
+
+    $bill = actingAsPatient($this->patient)->getJson('/api/patient/invoices')->assertOk()->json('data.0');
+    expect($bill['id'])->toBe($invoice->id)
+        ->and($bill)->not->toHaveKeys(['notes', 'claim_status', 'claim_reference', 'void_reason']);
+});
+
+it('lets patients book only practitioners who take online bookings', function () {
+    $day = nextWorkday('10:00', daysAhead: 2);
+    $params = ['practitioner_id' => $this->therapist->id, 'branch_id' => $this->branch->id, 'service_id' => $this->service->id];
+    $this->therapist->forceFill(['online_bookable' => false])->save();
+
+    expect(collect(actingAsPatient($this->patient)->getJson('/api/patient/catalog')->assertOk()->json('data.practitioners'))->pluck('id'))->not->toContain($this->therapist->id);
+    actingAsPatient($this->patient)->getJson('/api/patient/availability?'.http_build_query($params + ['date' => $day->toDateString()]))
+        ->assertUnprocessable()->assertJsonPath('code', 'practitioner_not_bookable');
+    actingAsPatient($this->patient)->postJson('/api/patient/appointments', $params + ['local_start' => $day->format('Y-m-d\TH:i')])
+        ->assertUnprocessable()->assertJsonPath('code', 'practitioner_not_bookable');
+
+    // Nor can staff who do not treat patients.
+    $this->owner->forceFill(['is_practitioner' => false])->save();
+    actingAsPatient($this->patient)->postJson('/api/patient/appointments', ['practitioner_id' => $this->owner->id] + $params + ['local_start' => $day->format('Y-m-d\TH:i')])
+        ->assertUnprocessable()->assertJsonPath('code', 'practitioner_not_bookable');
+});
+
+it('needs the payment links feature to pay a bill online', function () {
+    $plan = SubscriptionPlan::query()->create(['name' => 'Portal only', 'code' => 'portal-only', 'price_minor' => 100, 'billing_cycle' => 'monthly',
+        'features' => ['patient_portal' => true]]);
+    app(SubscriptionService::class)->assign($this->tenant, $plan, null);
+    $invoice = inTenant($this->tenant, function () {
+        $invoices = app(InvoiceService::class);
+
+        return $invoices->post($invoices->createDraft(['patient_id' => $this->patient->id, 'branch_id' => $this->branch->id, 'items' => [['description' => 'Visit', 'unit_price_minor' => 50000]]], $this->owner->id), $this->owner->id);
+    });
+
+    actingAsPatient($this->patient)->postJson("/api/patient/invoices/{$invoice->id}/pay")->assertForbidden()->assertJsonPath('code', 'feature_not_in_plan');
 });

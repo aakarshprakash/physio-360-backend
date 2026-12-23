@@ -25,10 +25,17 @@ class AppointmentNotification extends Notification
         $when = CarbonImmutable::parse($a->local_starts_at)->format('l, j F Y \a\t g:i A');
         $clinic = $a->tenant->name;
 
+        [$subject, $intro] = match ($this->kind) {
+            'reminder' => ["Reminder: your appointment at {$clinic}", 'This is a reminder of your appointment'],
+            'rescheduled' => ["Your appointment at {$clinic} has moved", 'Your appointment has been moved to'],
+            'cancelled' => ["Your appointment at {$clinic} is cancelled", 'This appointment has been cancelled'],
+            default => ["Your appointment at {$clinic} is booked", 'Your appointment has been booked'],
+        };
+
         $message = (new MailMessage)
-            ->subject($this->kind === 'reminder' ? "Reminder: your appointment at {$clinic}" : "Your appointment at {$clinic} is booked")
+            ->subject($subject)
             ->greeting('Hello '.$a->patient->first_name.',')
-            ->line(($this->kind === 'reminder' ? 'This is a reminder of your appointment' : 'Your appointment has been booked').':')
+            ->line($intro.':')
             ->line("**{$when}** with {$a->practitioner->name}")
             ->line($a->type->value === 'home_visit' ? 'Home visit' : $a->branch->name.($a->branch->address ? ', '.$a->branch->address : ''));
 

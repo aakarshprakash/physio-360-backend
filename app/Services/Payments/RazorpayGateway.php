@@ -33,6 +33,14 @@ class RazorpayGateway
             throw new DomainRuleViolation('Online payments are not configured for this clinic.', 'gateway_not_configured');
         }
 
+        // Hand out the open link again rather than a second one: two live links for one balance can both be paid.
+        $open = PaymentLink::query()->where('invoice_id', $invoice->id)->where('gateway', self::NAME)
+            ->where('status', 'created')->where('amount_minor', $amountMinor)->where('expires_at', '>', now()->addHour())
+            ->latest('id')->first();
+        if ($open) {
+            return $open;
+        }
+
         $credentials = $this->credentials($tenant);
         $patient = $invoice->patient;
         $expiresAt = CarbonImmutable::now()->addDays(7);
