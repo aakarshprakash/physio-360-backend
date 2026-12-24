@@ -250,6 +250,31 @@ it('lists uninvoiced completed appointments for the front desk', function () {
     actingAsStaff($this->owner)->getJson('/api/billing/uninvoiced-appointments')->assertJsonCount(0, 'data');
 });
 
+it('lists one patient\'s unbilled visits for the invoice editor and bills each visit only once', function () {
+    $therapist = staff($this->tenant, Role::Therapist);
+    $other = patient($this->tenant);
+    $complete = function ($who, string $time) use ($therapist) {
+        $a = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($who, $therapist, nextWorkday($time), ['serviceId' => $this->service->id])));
+        foreach (['confirmed', 'checked_in', 'completed'] as $status) {
+            actingAsStaff($this->owner)->postJson("/api/appointments/{$a->id}/status", ['status' => $status])->assertOk();
+        }
+
+        return $a;
+    };
+    $mine = $complete($this->patient, '10:00');
+    $complete($other, '11:00');
+
+    actingAsStaff($this->owner)->getJson("/api/billing/uninvoiced-appointments?patient_id={$this->patient->id}")->assertOk()
+        ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $mine->id)->assertJsonPath('data.0.service.id', $this->service->id);
+
+    $line = ['service_id' => $this->service->id, 'appointment_id' => $mine->id, 'description' => 'Visit', 'quantity' => 1, 'unit_price_minor' => 80000];
+    actingAsStaff($this->owner)->postJson('/api/invoices', ['patient_id' => $this->patient->id, 'branch_id' => $this->branch->id, 'items' => [$line]])->assertCreated();
+
+    actingAsStaff($this->owner)->getJson("/api/billing/uninvoiced-appointments?patient_id={$this->patient->id}")->assertJsonCount(0, 'data');
+    actingAsStaff($this->owner)->postJson('/api/invoices', ['patient_id' => $this->patient->id, 'branch_id' => $this->branch->id, 'items' => [$line]])
+        ->assertUnprocessable()->assertJsonPath('code', 'already_invoiced');
+});
+
 it('filters invoices by payment status', function () {
     $paid = draft([['service_id' => $this->service->id]])->json('data.id');
     $open = draft([['service_id' => $this->service->id]])->json('data.id');

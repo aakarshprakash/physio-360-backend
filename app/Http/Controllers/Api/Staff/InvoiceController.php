@@ -326,6 +326,7 @@ class InvoiceController extends Controller
         $appointments = Appointment::query()
             ->visibleTo($request->user())
             ->where('status', 'completed')
+            ->when($request->integer('patient_id'), fn ($q, int $patientId) => $q->where('patient_id', $patientId)) // the invoice editor asks per patient
             ->where('completed_at', '>=', now()->subDays(self::UNINVOICED_DAYS))
             ->whereNotExists(fn ($q) => $q->selectRaw('1')->from('invoice_items')
                 ->join('invoices', 'invoices.id', '=', 'invoice_items.invoice_id')
