@@ -139,7 +139,8 @@ class PortalController extends Controller
             ->limit(100)
             ->get();
 
-        [$upcoming, $past] = $all->partition(fn (Appointment $a) => $a->ends_at->isFuture() && in_array($a->status, AppointmentStatus::blocking(), true));
+        // blocking() includes Completed (it still holds the slot), but a finished visit is never "upcoming" for the patient.
+        [$upcoming, $past] = $all->partition(fn (Appointment $a) => $a->ends_at->isFuture() && $a->status !== AppointmentStatus::Completed && in_array($a->status, AppointmentStatus::blocking(), true));
 
         $present = fn ($rows) => $rows->map(fn (Appointment $a) => (new PortalAppointmentResource($a))->toArray($request) + [
             'can_cancel' => $this->canCancel($a),

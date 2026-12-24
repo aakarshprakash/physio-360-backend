@@ -142,6 +142,20 @@ it('signs consent forms from the app', function () {
     actingAsPatient($this->patient)->getJson('/api/patient/consents')->assertJsonCount(count($pending) - 1, 'data.pending');
 });
 
+it('moves a visit out of upcoming as soon as it is completed, even before its scheduled end', function () {
+    $done = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $this->therapist, nextWorkday('10:00', daysAhead: 2))));
+    $next = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $this->therapist, nextWorkday('11:00', daysAhead: 3))));
+
+    foreach (['confirmed', 'checked_in', 'completed'] as $s) {
+        actingAsStaff($this->owner)->postJson("/api/appointments/{$done->id}/status", ['status' => $s])->assertOk();
+    }
+
+    actingAsPatient($this->patient)->getJson('/api/patient/appointments')->assertOk()
+        ->assertJsonCount(1, 'data.upcoming')
+        ->assertJsonPath('data.upcoming.0.id', $next->id)
+        ->assertJsonPath('data.past.0.id', $done->id);
+});
+
 it('collects one feedback rating per completed visit', function () {
     $appointment = inTenant($this->tenant, fn () => app(BookingService::class)->book(bookingRequest($this->patient, $this->therapist, nextWorkday('15:00'))));
 
